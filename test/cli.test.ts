@@ -159,7 +159,8 @@ describe("mistral provider wiring", () => {
     writeJson(home, "whoami_cache.json", {
       "oidc:v1:test": {
         format: 3,
-        stored_at_timestamp: 1796655701,
+        // Stamped relative to now so the fixture can never expire against the TTL.
+        stored_at_timestamp: Math.floor(Date.now() / 1000),
         payload: {
           plan_type: "chat",
           plan_name: "FREE",
@@ -171,7 +172,7 @@ describe("mistral provider wiring", () => {
     });
     writeJson(home, "model_catalog_cache.json", {
       "oidc:v1:test": {
-        stored_at_timestamp: 1796653478,
+        stored_at_timestamp: Math.floor(Date.now() / 1000) - 2223,
         payload: { models: [{ id: "mistral-large-4-0", publisher: "mistral" }] },
       },
     });
@@ -249,5 +250,43 @@ describe("mistral provider wiring", () => {
     Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
     await runCli(["--json"]);
     expect(process.exitCode).not.toBe(1);
+  });
+
+  it("treats a fresh credits-only quota-axi row as provider data, exactly as at base (non-mistral)", async () => {
+    const { dir } = tempDir("usage-axi-cli-credits-");
+    const quotaPath = writeJson(dir, "quota-credits.json", {
+      generatedAt: new Date().toISOString(),
+      providers: [
+        {
+          provider: "grok",
+          label: "Grok",
+          windows: [],
+          quotaSemantics: {
+            status: "unknown",
+            description: "credits-only row",
+            effectiveAvailability: [{ scope: "all_models", status: "unknown", boundedBy: [] }],
+          },
+          credits: { remaining: 42, unit: "credits" },
+          state: { status: "fresh", stale: false, refreshedAt: new Date().toISOString() },
+        },
+      ],
+    });
+    Object.assign(process.env, {
+      USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
+      USAGE_AXI_QUOTA_AXI_JSON: quotaPath,
+      USAGE_AXI_OPENCODE_MODELS: missingFixture(),
+      USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+      USAGE_AXI_VIBE_HOME: missingFixture(),
+    });
+    const payload = JSON.parse(await runCli(["--json"]));
+    // Credits are data: a fresh credits-only row is provider data for any
+    // non-mistral source, so the run must not exit 1.
+    expect(payload.providers.map((item: { provider: string }) => item.provider)).toEqual(["grok"]);
+    expect(payload.providers[0].credits.remaining).toBe(42);
+    expect(process.exitCode).not.toBe(1);
+    const doc = JSON.parse(await runCli(["doctor", "--json"]));
+    const fresh = doc.checks.find((check: { check: string }) => check.check === "fresh-providers");
+    expect(fresh.status).toBe("ok");
+    expect(fresh.detail).toBe("1 of 1 providers fresh");
   });
 });

@@ -1,4 +1,3 @@
-import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { collapseHome, readJsonFile, readTextFile } from "../lib/fs.js";
@@ -7,14 +6,12 @@ import type { ProviderQuota, QuotaSemantics, UsagePool } from "../types.js";
 /**
  * Read-only telemetry for the `mistral` provider from Mistral Vibe's local
  * metadata (`$VIBE_HOME`, default `~/.vibe`): the whoami cache plan fields,
- * the model catalog, the GrowthBook catalog filter, the root `active_model`
- * pin in `config.toml`, and per-session `meta.json` model names.
+ * the model catalog, the GrowthBook catalog filter, and the root
+ * `active_model` pin in `config.toml`.
  *
  * Security invariant: only non-secret metadata is read. The API key, OS
  * keychain, tokens, `customer_id`, and the OS account name are never read
- * into the report; the whoami payload is allowlisted key by key, and session
- * model names are published only when the public model catalog also lists
- * them, so a fine-tuned id cannot carry account identity out. Only plan
+ * into the report; the whoami payload is allowlisted key by key. Only plan
  * names, pool model ids, and freshness timestamps are emitted.
  */
 
@@ -29,26 +26,30 @@ const WHOAMI_PLAN_KEYS = ["plan_name", "plan_type", "has_paid_vibe_entitlement"]
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Upper bound on per-session `meta.json` re-reads per run, newest sessions
- * first, so a huge session history cannot turn one report into a scan.
+ * Largest absolute time value `Date` can represent (ECMA-262: ±8.64e15 ms).
+ * Anything beyond it is not a time and must never reach `new Date(...)`.
  */
-export const MAX_SESSION_META_READS = 100;
+const MAX_DATE_MS = 8.64e15;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
- * Vibe honours `VIBE_HOME`; usage-axi honours it too. `USAGE_AXI_VIBE_HOME`
- * wins when both are set so tests can stay hermetic on machines that have a
- * real relocated vibe home.
+ * Vibe honours `VIBE_HOME`; usage-axi honours it too, with Vibe's own rules
+ * (vibe/utils/vibe_home.py): an empty value counts as unset, and a leading
+ * `~` is expanded against the OS home. `USAGE_AXI_VIBE_HOME` wins when both
+ * are set so tests can stay hermetic on machines that have a real relocated
+ * vibe home.
  */
 function vibeHome(): string {
-  return (
-    process.env["USAGE_AXI_VIBE_HOME"] ??
-    process.env["VIBE_HOME"] ??
-    join(homedir(), ".vibe")
-  );
+  for (const key of ["USAGE_AXI_VIBE_HOME", "VIBE_HOME"] as const) {
+    const value = process.env[key];
+    if (value === undefined || value === "") continue;
+    if (value === "~" || value.startsWith("~/")) return join(homedir(), value.slice(2));
+    return value;
+  }
+  return join(homedir(), ".vibe");
 }
 
 type CacheEntry = { payload: Record<string, unknown>; storedAt: number | null };
@@ -114,61 +115,59 @@ function readCatalogFilter(home: string): CatalogFilter {
 
 /**
  * The root-table `active_model` pin from `config.toml`, in either TOML quote
- * style. Keys inside `[table]` sections are not the pin and are ignored.
+ * style. Keys inside `[table]` sections are not the pin and are ignored, and
+ * a `[...]`-looking line inside a multi-line array or string is not a table
+ * header either.
  */
 function readActiveModel(home: string): string | null {
   const text = readTextFile(join(home, "config.toml"));
   if (!text) return null;
   let inTable = false;
+  let arrayDepth = 0;
+  let multilineString: string | null = null;
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
-    if (trimmed.startsWith("[")) {
+    if (multilineString === null && arrayDepth === 0 && /^\[{1,2}[^\]]*\]{1,2}\s*(#.*)?$/.test(trimmed)) {
       inTable = true;
-      continue;
+    } else if (!inTable && multilineString === null && arrayDepth === 0) {
+      const match = trimmed.match(/^active_model\s*=\s*["']([^"']+)["']/);
+      if (match) return match[1];
     }
-    if (inTable) continue;
-    const match = trimmed.match(/^active_model\s*=\s*["']([^"']+)["']/);
-    if (match) return match[1];
+    // Track multi-line arrays and strings so a `[table]`-looking line inside
+    // one is not mistaken for a header on the next line.
+    let index = 0;
+    while (index < line.length) {
+      if (multilineString !== null) {
+        if (line.startsWith(multilineString, index)) {
+          multilineString = null;
+          index += 3;
+        } else {
+          index += 1;
+        }
+        continue;
+      }
+      const char = line[index];
+      if (char === '"' || char === "'") {
+        if (line.startsWith(char.repeat(3), index)) {
+          multilineString = char.repeat(3);
+          index += 3;
+          continue;
+        }
+        index += 1;
+        while (index < line.length && line[index] !== char) {
+          if (char === '"' && line[index] === "\\") index += 1;
+          index += 1;
+        }
+        index += 1;
+        continue;
+      }
+      if (char === "#") break;
+      if (char === "[") arrayDepth += 1;
+      else if (char === "]") arrayDepth = Math.max(0, arrayDepth - 1);
+      index += 1;
+    }
   }
   return null;
-}
-
-/**
- * Model ids local sessions actually ran, read from non-secret session
- * `meta.json` files, newest sessions first and bounded by
- * MAX_SESSION_META_READS. Only ids the public model catalog also lists are
- * kept: a custom or fine-tuned id (ft:...:<workspace>:...) can carry account
- * identity and must never be published.
- */
-function readSessionModelIds(home: string, catalogIds: ReadonlySet<string>): string[] {
-  const unified = join(home, "logs", "session", "unified");
-  let entries: string[];
-  try {
-    entries = readdirSync(unified, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return [];
-  }
-  const byMtime = entries
-    .map((name) => {
-      try {
-        return { name, mtimeMs: statSync(join(unified, name)).mtimeMs };
-      } catch {
-        return { name, mtimeMs: -1 };
-      }
-    })
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, MAX_SESSION_META_READS);
-  const ids = new Set<string>();
-  for (const session of byMtime) {
-    const read = readJsonFile(join(unified, session.name, "meta.json"));
-    if (!read.ok || !isObject(read.value)) continue;
-    const config = isObject(read.value["config"]) ? read.value["config"] : null;
-    const model = config && typeof config["model_name"] === "string" ? config["model_name"] : null;
-    if (model && catalogIds.has(model)) ids.add(model);
-  }
-  return [...ids].sort();
 }
 
 function unknownSemantics(description: string): QuotaSemantics {
@@ -180,15 +179,18 @@ function unknownSemantics(description: string): QuotaSemantics {
 }
 
 function stateFromStamp(storedAt: number | null, nowMs: number): ProviderQuota["state"] {
-  if (storedAt === null) {
+  // A missing, non-finite, or out-of-range stamp (e.g. 1e13 or 1e999 in a
+  // corrupt cache) is not a time: report the provider stale, never throw.
+  const stampMs = storedAt === null ? Number.NaN : storedAt * 1000;
+  if (!Number.isFinite(stampMs) || Math.abs(stampMs) > MAX_DATE_MS) {
     return { status: "stale", stale: true };
   }
-  const ageMs = nowMs - storedAt * 1000;
+  const ageMs = nowMs - stampMs;
   const stale = ageMs > CACHE_TTL_MS || ageMs < -CACHE_TTL_MS;
   return {
     status: stale ? "stale" : "fresh",
     stale,
-    refreshedAt: new Date(storedAt * 1000).toISOString(),
+    refreshedAt: new Date(stampMs).toISOString(),
   };
 }
 
@@ -247,14 +249,11 @@ export async function loadMistralVibe(): Promise<MistralVibeLoad> {
   const catalogIds = readCatalogModelIds(home);
   const filter = readCatalogFilter(home);
   const activeModel = readActiveModel(home);
-  const sessionModels = readSessionModelIds(home, new Set(catalogIds));
 
   const hidden = new Set(filter.hide);
   // Never advertise a model the catalog filter hides: a router picking it would
   // get Vibe's silent fallback to another model.
-  const models = [...new Set([...catalogIds, ...sessionModels])]
-    .filter((id) => !hidden.has(id))
-    .sort();
+  const models = [...new Set(catalogIds)].filter((id) => !hidden.has(id)).sort();
 
   const hiddenPinned =
     activeModel !== null && hidden.has(activeModel) ? activeModel : null;

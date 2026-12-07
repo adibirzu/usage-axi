@@ -186,19 +186,24 @@ function namesWorkerMatch(value: string): string | null {
 /**
  * The adapter named as a whole path or word component of an interpreter's argv,
  * anchored on both sides for the same reason (`python -m pi` matches; the `pi`
- * inside `pip` does not). EXACT_WORKER_NAMES names additionally require the
- * match to end at a word boundary, so `node …/vibe-app-server` does not match
- * `vibe`, and are only searched in the head of argv before the first long
- * option: `--workspace vibe` and `--directory …/vibe` are flag values, not
- * the command, and must never count as an agent.
+ * inside `pip` does not). EXACT_WORKER_NAMES names additionally match only the
+ * interpreter's command token — the first argv token after the interpreter that
+ * is not itself an option — compared by basename, so `node …/vibe-app-server`
+ * does not match `vibe`, while `node --no-warnings /usr/local/bin/vibe` and
+ * `python3 -m vibe` do. Option values (`-w vibe`, `--workspace vibe`,
+ * `-d …/vibe`) and later positional path arguments (`node build.js
+ * /srv/projects/vibe`) are never the command and must never count as agents.
  */
 function argvNamesWorkerMatch(value: string): string | null {
+  const tokens = value.trim().split(/\s+/).filter((token) => token.length > 0);
   for (const name of WORKER_NAMES) {
+    if (EXACT_WORKER_NAMES.has(name)) {
+      const command = tokens.slice(1).find((token) => !token.startsWith("-"));
+      if (command !== undefined && baseName(command) === name) return name;
+      continue;
+    }
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const exact = EXACT_WORKER_NAMES.has(name);
-    const tail = exact ? "(\\s|$)" : "([-_./]|\\s|$)";
-    const head = exact ? value.replace(/\s--.*$/s, "") : value;
-    if (new RegExp(`(^|/|\\s)${escaped}${tail}`).test(head)) return name;
+    if (new RegExp(`(^|/|\\s)${escaped}([-_./]|\\s|$)`).test(value)) return name;
   }
   return null;
 }

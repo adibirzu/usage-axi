@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadMistralVibe, MAX_SESSION_META_READS } from "../../src/sources/mistral-vibe.js";
+import { loadMistralVibe } from "../../src/sources/mistral-vibe.js";
 import { clearUsageEnv, tempDir, writeJson } from "../support/harness.js";
 
 afterEach(clearUsageEnv);
@@ -10,16 +10,33 @@ afterEach(clearUsageEnv);
 const SECRET_CUSTOMER_ID = "fake-customer-id-value";
 const SECRET_API_KEY = "fake-api-key-value";
 
+/**
+ * A cache stamp that is fresh no matter what wall-clock date the suite runs
+ * on: fixtures are stamped relative to Date.now() so no fixture can expire.
+ */
+const freshStamp = (): number => Math.floor(Date.now() / 1000);
+
+/** Run `fn` with HOME pointed at `home`, restoring the real HOME afterwards. */
+async function withHome<T>(home: string, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env["HOME"];
+  process.env["HOME"] = home;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env["HOME"];
+    else process.env["HOME"] = previous;
+  }
+}
+
 /** A synthetic non-secret $VIBE_HOME fixture: plan caches, catalog, filter, config, sessions. */
-function writeVibeHome(dir: string): string {
-  const home = join(dir, "vibe-home");
+function writeVibeHomeAt(home: string, stamp: number = freshStamp()): string {
   mkdirSync(join(home, "logs", "session", "unified", "s1"), { recursive: true });
   // Envelope entries are keyed by a credential hash; the payload also carries
   // customer_id and an api_key-shaped field that must never leave the adapter.
   writeJson(home, "whoami_cache.json", {
     "oidc:v1:test": {
       format: 3,
-      stored_at_timestamp: 1796655701,
+      stored_at_timestamp: stamp,
       payload: {
         plan_type: "chat",
         plan_name: "FREE",
@@ -32,7 +49,7 @@ function writeVibeHome(dir: string): string {
   });
   writeJson(home, "model_catalog_cache.json", {
     "oidc:v1:test": {
-      stored_at_timestamp: 1796653478,
+      stored_at_timestamp: stamp - 2223,
       payload: {
         // Secret-shaped keys in the catalog payload must never leave the adapter.
         api_key: SECRET_API_KEY,
@@ -46,7 +63,7 @@ function writeVibeHome(dir: string): string {
   });
   writeJson(home, "experiment_eval_cache.json", {
     "oidc:v1:test": {
-      stored_at_timestamp: 1796653493,
+      stored_at_timestamp: stamp - 2208,
       payload: {
         features: {
           vibe_cli_model_catalog_filter: {
@@ -84,6 +101,10 @@ function writeVibeHome(dir: string): string {
     config: { model_name: "ft:acme:workspace-42:custom-model" },
   });
   return home;
+}
+
+function writeVibeHome(dir: string, stamp?: number): string {
+  return writeVibeHomeAt(join(dir, "vibe-home"), stamp);
 }
 
 describe("mistral-vibe source", () => {
@@ -223,26 +244,67 @@ describe("mistral-vibe review findings", () => {
 
   it("reports a fresh cache with refreshedAt from stored_at_timestamp", async () => {
     const { dir, cleanup } = tempDir();
-    process.env["USAGE_AXI_VIBE_HOME"] = writeVibeHome(dir);
+    const stamp = freshStamp();
+    process.env["USAGE_AXI_VIBE_HOME"] = writeVibeHome(dir, stamp);
     const load = await loadMistralVibe();
     cleanup();
     if (!load.ok) throw new Error("expected load");
     expect(load.provider.state.status).toBe("fresh");
     expect(load.provider.state.stale).toBe(false);
-    expect(load.provider.state.refreshedAt).toBe(new Date(1796655701 * 1000).toISOString());
+    expect(load.provider.state.refreshedAt).toBe(new Date(stamp * 1000).toISOString());
   });
 
-  it("honours VIBE_HOME when USAGE_AXI_VIBE_HOME is unset", async () => {
+  it("honours VIBE_HOME when USAGE_AXI_VIBE_HOME is unset, hermetically (empty HOME)", async () => {
     const { dir, cleanup } = tempDir();
     const home = writeVibeHome(dir);
+    // Point HOME at an empty dir so a regression that ignores VIBE_HOME and
+    // falls back to ~/.vibe cannot pass by reading this machine's real one.
+    const emptyHome = join(dir, "empty-home");
+    mkdirSync(emptyHome, { recursive: true });
     delete process.env["USAGE_AXI_VIBE_HOME"];
     process.env["VIBE_HOME"] = home;
-    const load = await loadMistralVibe();
-    cleanup();
-    expect(load.ok).toBe(true);
-    if (!load.ok) return;
-    expect(load.provider.plan).toBe("FREE");
-    expect(load.provider.state.status).toBe("fresh");
+    try {
+      const load = await withHome(emptyHome, () => loadMistralVibe());
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+      expect(load.provider.plan).toBe("FREE");
+      expect(load.provider.state.status).toBe("fresh");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("treats an empty VIBE_HOME as unset, like Vibe, and falls back to the OS home", async () => {
+    const { dir, cleanup } = tempDir();
+    const osHome = join(dir, "os-home");
+    writeVibeHomeAt(join(osHome, ".vibe"));
+    delete process.env["USAGE_AXI_VIBE_HOME"];
+    process.env["VIBE_HOME"] = "";
+    try {
+      const load = await withHome(osHome, () => loadMistralVibe());
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+      expect(load.provider.plan).toBe("FREE");
+      expect(load.provider.state.status).toBe("fresh");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("expands a leading ~ in VIBE_HOME like Vibe's expanduser", async () => {
+    const { dir, cleanup } = tempDir();
+    const osHome = join(dir, "os-home");
+    writeVibeHomeAt(join(osHome, "vibe-home"));
+    delete process.env["USAGE_AXI_VIBE_HOME"];
+    process.env["VIBE_HOME"] = "~/vibe-home";
+    try {
+      const load = await withHome(osHome, () => loadMistralVibe());
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+      expect(load.provider.plan).toBe("FREE");
+    } finally {
+      cleanup();
+    }
   });
 
   it("prefers USAGE_AXI_VIBE_HOME over VIBE_HOME so tests stay hermetic", async () => {
@@ -283,6 +345,45 @@ describe("mistral-vibe review findings", () => {
     expect(load.provider.quotaSemantics.description).toContain("mistral-medium-latest");
     // The [profile] table's active_model must not be read as the pin.
     expect(load.provider.quotaSemantics.description).not.toContain("mistral-large-4-0 is hidden");
+  });
+
+  it("ignores a table's active_model even when the table is the only one present", async () => {
+    const { dir, cleanup } = tempDir();
+    const home = writeVibeHome(dir);
+    writeFileSync(
+      join(home, "config.toml"),
+      `[profile]\nactive_model = "mistral-medium-latest"\n`,
+    );
+    process.env["USAGE_AXI_VIBE_HOME"] = home;
+    const load = await loadMistralVibe();
+    cleanup();
+    if (!load.ok) throw new Error("expected load");
+    // No root pin exists, so no hidden-pin mismatch may be reported.
+    expect(load.provider.quotaSemantics.description).not.toContain("is hidden");
+  });
+
+  it("does not mistake a bracketed line inside a multi-line array or string for a table header", async () => {
+    const { dir, cleanup } = tempDir();
+    const home = writeVibeHome(dir);
+    writeFileSync(
+      join(home, "config.toml"),
+      [
+        "models = [",
+        "  [profile]",
+        "]",
+        'note = """',
+        "[profile]",
+        '"""',
+        'active_model = "mistral-medium-latest"',
+        "",
+      ].join("\n"),
+    );
+    process.env["USAGE_AXI_VIBE_HOME"] = home;
+    const load = await loadMistralVibe();
+    cleanup();
+    if (!load.ok) throw new Error("expected load");
+    // The root pin after the array and multi-line string must still be found.
+    expect(load.provider.quotaSemantics.description).toContain("mistral-medium-latest");
   });
 
   it("does not hardcode FREE in the catalog-filter note on a paid plan", async () => {
@@ -328,23 +429,25 @@ describe("mistral-vibe review findings", () => {
     expect(serialized).not.toContain("username");
   });
 
-  it("bounds the number of session meta.json files it re-reads", async () => {
-    const { dir, cleanup } = tempDir();
-    const home = writeVibeHome(dir);
-    const unified = join(home, "logs", "session", "unified");
-    for (let i = 0; i < MAX_SESSION_META_READS + 50; i += 1) {
-      const session = `bulk-${i}`;
-      mkdirSync(join(unified, session), { recursive: true });
-      writeJson(join(unified, session), "meta.json", {
-        session_id: session,
-        config: { model_name: "mistral-large-4-0" },
-      });
+  it("treats an out-of-range or non-finite stored_at_timestamp as stale and never aborts the report", async () => {
+    for (const content of [
+      '{"oidc:v1:test": {"stored_at_timestamp": 1e13, "payload": {"plan_name": "FREE"}}}',
+      '{"oidc:v1:test": {"stored_at_timestamp": 1e999, "payload": {"plan_name": "FREE"}}}',
+    ]) {
+      const { dir, cleanup } = tempDir();
+      const home = join(dir, "vibe-home");
+      mkdirSync(home, { recursive: true });
+      writeJson(home, "auth_mechanism.json", { version: 1, mechanism: "api_key", source: "explicit" });
+      writeFileSync(join(home, "whoami_cache.json"), content);
+      process.env["USAGE_AXI_VIBE_HOME"] = home;
+      const load = await loadMistralVibe();
+      cleanup();
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+      expect(load.provider.state.status).toBe("stale");
+      expect(load.provider.state.stale).toBe(true);
+      expect(load.provider.state.refreshedAt).toBeUndefined();
+      expect(load.provider.plan).toBe("FREE");
     }
-    process.env["USAGE_AXI_VIBE_HOME"] = home;
-    const load = await loadMistralVibe();
-    cleanup();
-    if (!load.ok) throw new Error("expected load");
-    const models = (load.provider.pools ?? []).flatMap((pool) => pool.models ?? []);
-    expect(models).toContain("mistral-large-4-0");
   });
 });

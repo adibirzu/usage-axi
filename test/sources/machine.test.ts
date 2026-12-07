@@ -337,4 +337,23 @@ describe("vibe worker names match exactly only", () => {
     expect(fleet.agents).toBe(2);
     expect(fleet.roots.map((root) => root.match).sort()).toEqual(["vibe", "vibe"]);
   });
+
+  it("counts only the interpreter's command token: option values and positional paths never count", () => {
+    const comm = [
+      "  100     1    1024 node",
+      "  200     1    1024 python3",
+      "  300     1    1024 node",
+      "  400     1    1024 node",
+    ].join("\n");
+    const argv = [
+      "  100 node server.js -w vibe",
+      "  200 python3 -m http.server -d /srv/projects/vibe",
+      "  300 node build.js /srv/projects/vibe",
+      "  400 node --no-warnings /usr/local/bin/vibe",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    // Only pid 400 runs vibe as its command; the rest pass vibe as a flag
+    // value or a positional path argument.
+    expect(fleet.roots).toEqual([{ pid: 400, comm: "node", match: "vibe", via: "argv" }]);
+  });
 });
