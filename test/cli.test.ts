@@ -211,4 +211,43 @@ describe("mistral provider wiring", () => {
     const vibe = payload.sources.find((source: { source: string }) => source.source === "mistral-vibe");
     expect(vibe.status).toBe("unavailable");
   });
+
+  it("does not turn a failing run into exit 0 via a fresh window-less mistral row", async () => {
+    const { dir } = tempDir("usage-axi-cli-exit-");
+    Object.assign(process.env, {
+      USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
+      USAGE_AXI_QUOTA_AXI_JSON: missingFixture(),
+      USAGE_AXI_OPENCODE_MODELS: missingFixture(),
+      USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+      ...vibeHomeEnv(),
+    });
+    const payload = JSON.parse(await runCli(["--json"]));
+    // The only provider row is mistral: fresh, but with zero windows and unknown
+    // semantics, i.e. no provider data. Exit must stay 1, never success.
+    expect(payload.providers.map((item: { provider: string }) => item.provider)).toEqual(["mistral"]);
+    expect(payload.providers[0].state.status).toBe("fresh");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("doctor fresh-providers stays warn when the only fresh row carries no data", async () => {
+    const { dir } = tempDir("usage-axi-cli-doctor-");
+    Object.assign(process.env, {
+      USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
+      USAGE_AXI_QUOTA_AXI_JSON: missingFixture(),
+      USAGE_AXI_OPENCODE_MODELS: missingFixture(),
+      USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+      ...vibeHomeEnv(),
+    });
+    const payload = JSON.parse(await runCli(["doctor", "--json"]));
+    const fresh = payload.checks.find((check: { check: string }) => check.check === "fresh-providers");
+    expect(fresh.status).toBe("warn");
+    expect(fresh.detail).toBe("0 of 1 providers fresh");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("stays exit 0 when a real usage source is healthy alongside mistral", async () => {
+    Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
+    await runCli(["--json"]);
+    expect(process.exitCode).not.toBe(1);
+  });
 });

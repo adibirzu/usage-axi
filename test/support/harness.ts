@@ -30,6 +30,7 @@ const ENV_KEYS = [
   "USAGE_AXI_AGENT_CEILING",
   "USAGE_AXI_SUITE_BUSY",
   "USAGE_AXI_VIBE_HOME",
+  "VIBE_HOME",
 ];
 
 export function clearUsageEnv(): void {

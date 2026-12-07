@@ -188,13 +188,17 @@ function namesWorkerMatch(value: string): string | null {
  * anchored on both sides for the same reason (`python -m pi` matches; the `pi`
  * inside `pip` does not). EXACT_WORKER_NAMES names additionally require the
  * match to end at a word boundary, so `node …/vibe-app-server` does not match
- * `vibe`.
+ * `vibe`, and are only searched in the head of argv before the first long
+ * option: `--workspace vibe` and `--directory …/vibe` are flag values, not
+ * the command, and must never count as an agent.
  */
 function argvNamesWorkerMatch(value: string): string | null {
   for (const name of WORKER_NAMES) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const tail = EXACT_WORKER_NAMES.has(name) ? "(\\s|$)" : "([-_./]|\\s|$)";
-    if (new RegExp(`(^|/|\\s)${escaped}${tail}`).test(value)) return name;
+    const exact = EXACT_WORKER_NAMES.has(name);
+    const tail = exact ? "(\\s|$)" : "([-_./]|\\s|$)";
+    const head = exact ? value.replace(/\s--.*$/s, "") : value;
+    if (new RegExp(`(^|/|\\s)${escaped}${tail}`).test(head)) return name;
   }
   return null;
 }

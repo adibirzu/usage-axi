@@ -53,10 +53,26 @@ export async function doctorCommand(args: string[], context: Context | undefined
   return renderDoctorToon(checks, binPath);
 }
 
+/**
+ * A provider row only counts as provider data when it actually carries usage
+ * data: at least one window, or a known quota semantics. A "fresh" row with
+ * zero windows and unknown semantics (the window-less mistral row) is plan
+ * metadata, not quota data, and must never turn a failing run into success.
+ */
+function bearsUsageData(provider: UsageResponse["providers"][number]): boolean {
+  return (
+    provider.windows.length > 0 ||
+    provider.quotaSemantics.status !== "unknown" ||
+    provider.quotaSemantics.effectiveAvailability.some((availability) => availability.status === "known")
+  );
+}
+
 function everyProviderFailed(response: UsageResponse): boolean {
   return (
     response.providers.length > 0 &&
-    response.providers.every((provider) => !["fresh", "stale"].includes(provider.state.status))
+    response.providers.every(
+      (provider) => !["fresh", "stale"].includes(provider.state.status) || !bearsUsageData(provider),
+    )
   );
 }
 
@@ -104,7 +120,9 @@ function buildDoctorChecks(
     status: machineMeasured ? "ok" : "warn",
     detail: machineMeasured ? "memory measured" : "memory reading unavailable",
   });
-  const fresh = response.providers.filter((provider) => provider.state.status === "fresh").length;
+  const fresh = response.providers.filter(
+    (provider) => provider.state.status === "fresh" && bearsUsageData(provider),
+  ).length;
   checks.push({
     check: "fresh-providers",
     status: fresh > 0 ? "ok" : "warn",

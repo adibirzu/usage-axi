@@ -315,4 +315,26 @@ describe("vibe worker names match exactly only", () => {
     expect(fleet.agents).toBe(1);
     expect(fleet.roots).toEqual([{ pid: 100, comm: "node", match: "vibe", via: "argv" }]);
   });
+
+  it("never counts a flag value or path argument ending in vibe as an agent", () => {
+    const comm = ["  100     1    1024 node", "  200     1    1024 python3"].join("\n");
+    const argv = [
+      "  100 node server.js --workspace vibe",
+      "  200 python3 -m http.server --directory /srv/projects/vibe",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    expect(fleet.agents).toBe(0);
+    expect(fleet.roots).toEqual([]);
+  });
+
+  it("still counts vibe as an interpreter command or -m module", () => {
+    const comm = ["  100     1    1024 node", "  200     1    1024 python3"].join("\n");
+    const argv = [
+      "  100 node /opt/vibe/bin/vibe --flag x",
+      "  200 python3 -m vibe",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    expect(fleet.agents).toBe(2);
+    expect(fleet.roots.map((root) => root.match).sort()).toEqual(["vibe", "vibe"]);
+  });
 });
