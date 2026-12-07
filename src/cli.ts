@@ -9,7 +9,7 @@ export const TOP_HELP = `usage: usage-axi [command] [flags]
 commands[4]:
   (none)=quota, machine, sources, doctor
 flags[5]:
-  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode>, --json, --full, --force, --help, -v/--version
+  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,mistral>, --json, --full, --force, --help, -v/--version
 examples:
   usage-axi
   usage-axi --json --full
@@ -26,7 +26,8 @@ description:
   agents counts invocation roots: a process whose command basename is a firstmate adapter
   (claude, codex, opencode, pi, pi-signed, grok, kimi, cline, cursor-agent, copilot, muse, agy),
   or begins with one followed by -/_/., or - for a bare node/python - whose argv names an
-  adapter. Matching descendants of a matching ancestor collapse to one invocation (a Codex
+  adapter. vibe and mistral-vibe match exactly only: vibe-app-server and vibe-kanban are
+  not counted. Matching descendants of a matching ancestor collapse to one invocation (a Codex
   node wrapper, codex binary, and codex-code-mode-host count as 1). Cursor private-worker /
   worker-start daemons are not task sessions and are excluded; a standalone cursor-agent is
   counted. usage-axi's own transient probes are excluded. This diverges from

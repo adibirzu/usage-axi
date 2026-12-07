@@ -53,10 +53,28 @@ export async function doctorCommand(args: string[], context: Context | undefined
   return renderDoctorToon(checks, binPath);
 }
 
+/**
+ * The window-less mistral-vibe row is plan metadata, not quota data: a fresh
+ * row with zero windows and unknown semantics must never turn a failing run
+ * into success. The exclusion applies to the mistral-vibe source only —
+ * every other provider keeps the base rule where a fresh/stale row counts as
+ * data, credits-only rows included.
+ */
+function lacksUsageData(provider: UsageResponse["providers"][number]): boolean {
+  if (provider.source !== "mistral-vibe") return false;
+  return (
+    provider.windows.length === 0 &&
+    provider.quotaSemantics.status === "unknown" &&
+    !provider.quotaSemantics.effectiveAvailability.some((availability) => availability.status === "known")
+  );
+}
+
 function everyProviderFailed(response: UsageResponse): boolean {
   return (
     response.providers.length > 0 &&
-    response.providers.every((provider) => !["fresh", "stale"].includes(provider.state.status))
+    response.providers.every(
+      (provider) => !["fresh", "stale"].includes(provider.state.status) || lacksUsageData(provider),
+    )
   );
 }
 
@@ -69,6 +87,7 @@ function buildDoctorChecks(
   const openusage = reports.find((report) => report.source === "openusage");
   const quotaAxi = reports.find((report) => report.source === "quota-axi");
   const catalog = reports.find((report) => report.source === "opencode-catalog");
+  const mistralVibe = reports.find((report) => report.source === "mistral-vibe");
 
   const usageOk = openusage?.status === "available" || quotaAxi?.status === "available";
   checks.push({
@@ -94,11 +113,18 @@ function buildDoctorChecks(
     detail: catalog?.detail ?? "unknown",
   });
   checks.push({
+    check: "mistral-vibe",
+    status: mistralVibe?.status === "available" ? "ok" : "warn",
+    detail: mistralVibe?.detail ?? "unknown",
+  });
+  checks.push({
     check: "machine",
     status: machineMeasured ? "ok" : "warn",
     detail: machineMeasured ? "memory measured" : "memory reading unavailable",
   });
-  const fresh = response.providers.filter((provider) => provider.state.status === "fresh").length;
+  const fresh = response.providers.filter(
+    (provider) => provider.state.status === "fresh" && !lacksUsageData(provider),
+  ).length;
   checks.push({
     check: "fresh-providers",
     status: fresh > 0 ? "ok" : "warn",

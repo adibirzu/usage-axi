@@ -9,7 +9,7 @@ import {
   tempDir,
   writeJson,
 } from "./support/harness.js";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 afterEach(() => {
@@ -30,6 +30,8 @@ function selectorsEnv(): Record<string, string> {
     USAGE_AXI_QUOTA_AXI_JSON: fixture("quota-axi-mac-20260913.json"),
     USAGE_AXI_OPENCODE_MODELS: fixture("opencode-models-mac-20260913.txt"),
     USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+    // Keep the vibe metadata source hermetic unless a test sets its own home.
+    USAGE_AXI_VIBE_HOME: missingFixture(),
   };
 }
 
@@ -132,7 +134,7 @@ describe("machine, sources, doctor", () => {
     Object.assign(process.env, selectorsEnv());
     const payload = JSON.parse(await runCli(["sources", "--json"]));
     const names = payload.sources.map((source: { source: string }) => source.source);
-    expect(names).toEqual(["openusage", "quota-axi", "opencode-catalog", "machine"]);
+    expect(names).toEqual(["openusage", "quota-axi", "opencode-catalog", "mistral-vibe", "machine"]);
   });
 
   it("reports doctor checks and fails when no source is available", async () => {
@@ -146,5 +148,145 @@ describe("machine, sources, doctor", () => {
     process.env["USAGE_AXI_OPENCODE_MODELS"] = missingFixture();
     await runCli(["doctor", "--json"]);
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("mistral provider wiring", () => {
+  function vibeHomeEnv(): Record<string, string> {
+    const { dir } = tempDir("usage-axi-vibe-");
+    const home = join(dir, "vibe-home");
+    mkdirSync(join(home, "logs", "session", "unified", "s1"), { recursive: true });
+    writeJson(home, "whoami_cache.json", {
+      "oidc:v1:test": {
+        format: 3,
+        // Stamped relative to now so the fixture can never expire against the TTL.
+        stored_at_timestamp: Math.floor(Date.now() / 1000),
+        payload: {
+          plan_type: "chat",
+          plan_name: "FREE",
+          has_paid_vibe_entitlement: false,
+          customer_id: "fake-customer-id-value",
+          api_base: "https://api.mistral.ai",
+        },
+      },
+    });
+    writeJson(home, "model_catalog_cache.json", {
+      "oidc:v1:test": {
+        stored_at_timestamp: Math.floor(Date.now() / 1000) - 2223,
+        payload: { models: [{ id: "mistral-large-4-0", publisher: "mistral" }] },
+      },
+    });
+    writeFileSync(join(home, "config.toml"), 'active_model = "mistral-large-4-0"\n');
+    writeJson(join(home, "logs", "session", "unified", "s1"), "meta.json", {
+      session_id: "s1",
+      config: { model_name: "mistral-large-4-0" },
+      context_tokens: 1234,
+    });
+    return { USAGE_AXI_VIBE_HOME: home };
+  }
+
+  it("accepts mistral and its vibe aliases as provider filters", async () => {
+    Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
+    for (const name of ["mistral", "vibe", "mistral-vibe"]) {
+      const payload = JSON.parse(await runCli(["--json", "--provider", name]));
+      expect(payload.providers.map((item: { provider: string }) => item.provider)).toEqual(["mistral"]);
+    }
+  });
+
+  it("reports the FREE plan with unknown headroom and no credentials in --json", async () => {
+    Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
+    const payload = JSON.parse(await runCli(["--json", "--full", "--provider", "mistral"]));
+    const mistral = payload.providers[0];
+    expect(mistral.plan).toBe("FREE");
+    expect(mistral.source).toBe("mistral-vibe");
+    expect(mistral.state.status).toBe("fresh");
+    expect(mistral.windows).toEqual([]);
+    expect(mistral.quotaSemantics.status).toBe("unknown");
+    expect(JSON.stringify(payload)).not.toContain("fake-customer-id-value");
+    expect(JSON.stringify(payload)).not.toContain("customer_id");
+  });
+
+  it("keeps mistral-vibe visible in sources even when its home is unreadable", async () => {
+    Object.assign(process.env, selectorsEnv());
+    const payload = JSON.parse(await runCli(["sources", "--json"]));
+    const vibe = payload.sources.find((source: { source: string }) => source.source === "mistral-vibe");
+    expect(vibe.status).toBe("unavailable");
+  });
+
+  it("does not turn a failing run into exit 0 via a fresh window-less mistral row", async () => {
+    const { dir } = tempDir("usage-axi-cli-exit-");
+    Object.assign(process.env, {
+      USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
+      USAGE_AXI_QUOTA_AXI_JSON: missingFixture(),
+      USAGE_AXI_OPENCODE_MODELS: missingFixture(),
+      USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+      ...vibeHomeEnv(),
+    });
+    const payload = JSON.parse(await runCli(["--json"]));
+    // The only provider row is mistral: fresh, but with zero windows and unknown
+    // semantics, i.e. no provider data. Exit must stay 1, never success.
+    expect(payload.providers.map((item: { provider: string }) => item.provider)).toEqual(["mistral"]);
+    expect(payload.providers[0].state.status).toBe("fresh");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("doctor fresh-providers stays warn when the only fresh row carries no data", async () => {
+    const { dir } = tempDir("usage-axi-cli-doctor-");
+    Object.assign(process.env, {
+      USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
+      USAGE_AXI_QUOTA_AXI_JSON: missingFixture(),
+      USAGE_AXI_OPENCODE_MODELS: missingFixture(),
+      USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+      ...vibeHomeEnv(),
+    });
+    const payload = JSON.parse(await runCli(["doctor", "--json"]));
+    const fresh = payload.checks.find((check: { check: string }) => check.check === "fresh-providers");
+    expect(fresh.status).toBe("warn");
+    expect(fresh.detail).toBe("0 of 1 providers fresh");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("stays exit 0 when a real usage source is healthy alongside mistral", async () => {
+    Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
+    await runCli(["--json"]);
+    expect(process.exitCode).not.toBe(1);
+  });
+
+  it("treats a fresh credits-only quota-axi row as provider data, exactly as at base (non-mistral)", async () => {
+    const { dir } = tempDir("usage-axi-cli-credits-");
+    const quotaPath = writeJson(dir, "quota-credits.json", {
+      generatedAt: new Date().toISOString(),
+      providers: [
+        {
+          provider: "grok",
+          label: "Grok",
+          windows: [],
+          quotaSemantics: {
+            status: "unknown",
+            description: "credits-only row",
+            effectiveAvailability: [{ scope: "all_models", status: "unknown", boundedBy: [] }],
+          },
+          credits: { remaining: 42, unit: "credits" },
+          state: { status: "fresh", stale: false, refreshedAt: new Date().toISOString() },
+        },
+      ],
+    });
+    Object.assign(process.env, {
+      USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
+      USAGE_AXI_QUOTA_AXI_JSON: quotaPath,
+      USAGE_AXI_OPENCODE_MODELS: missingFixture(),
+      USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+      USAGE_AXI_VIBE_HOME: missingFixture(),
+    });
+    const payload = JSON.parse(await runCli(["--json"]));
+    // Credits are data: a fresh credits-only row is provider data for any
+    // non-mistral source, so the run must not exit 1.
+    expect(payload.providers.map((item: { provider: string }) => item.provider)).toEqual(["grok"]);
+    expect(payload.providers[0].credits.remaining).toBe(42);
+    expect(process.exitCode).not.toBe(1);
+    const doc = JSON.parse(await runCli(["doctor", "--json"]));
+    const fresh = doc.checks.find((check: { check: string }) => check.check === "fresh-providers");
+    expect(fresh.status).toBe("ok");
+    expect(fresh.detail).toBe("1 of 1 providers fresh");
   });
 });

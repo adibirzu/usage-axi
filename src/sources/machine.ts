@@ -23,7 +23,18 @@ const WORKER_NAMES = [
   "copilot",
   "muse",
   "agy",
+  "vibe",
+  "mistral-vibe",
 ];
+
+/**
+ * Worker names that match ONLY on exact equality, mirroring llm-router-axi's
+ * EXACT_WORKER_NAMES rule: `vibe` matches the `vibe` binary but never
+ * `vibe-app-server` or `vibe-kanban`, and `mistral-vibe` never
+ * `mistral-vibe-worker`. Prefix/suffix extension (`-`, `_`, `.`) and argv
+ * word-boundary relaxation apply to every other name only.
+ */
+export const EXACT_WORKER_NAMES: ReadonlySet<string> = new Set(["vibe", "mistral-vibe"]);
 
 const TEST_RUNNER_RE =
   /(?:^|[\s/])(vitest|jest|mocha|ava|tap|pytest|phpunit|rspec|go test|cargo test|npm (?:run )?test|pnpm (?:run )?test|yarn (?:run )?test|bun (?:run )?test|deno test|gradle (?:run )?test|mvn (?:run )?test)(?:$|[\s])/;
@@ -157,12 +168,14 @@ function baseName(path: string): string {
  * The adapter a command basename names, if any: an exact adapter name, or an
  * adapter followed by `-`, `_`, or `.` (e.g. `codex.js`, `muse-bin-1`). Exact
  * equality is checked across the whole list first so `pi-signed` resolves to
- * itself rather than to the `pi` prefix. Deliberately not a bare substring:
- * `pip` must never read as `pi`.
+ * itself rather than to the `pi` prefix. Names in EXACT_WORKER_NAMES never get
+ * the prefix extension, so `vibe-app-server` does not read as `vibe`.
+ * Deliberately not a bare substring: `pip` must never read as `pi`.
  */
 function namesWorkerMatch(value: string): string | null {
   if (WORKER_NAMES.includes(value)) return value;
   for (const name of WORKER_NAMES) {
+    if (EXACT_WORKER_NAMES.has(name)) continue;
     if (value.startsWith(`${name}-`) || value.startsWith(`${name}_`) || value.startsWith(`${name}.`)) {
       return name;
     }
@@ -173,10 +186,22 @@ function namesWorkerMatch(value: string): string | null {
 /**
  * The adapter named as a whole path or word component of an interpreter's argv,
  * anchored on both sides for the same reason (`python -m pi` matches; the `pi`
- * inside `pip` does not).
+ * inside `pip` does not). EXACT_WORKER_NAMES names additionally match only the
+ * interpreter's command token — the first argv token after the interpreter that
+ * is not itself an option — compared by basename, so `node …/vibe-app-server`
+ * does not match `vibe`, while `node --no-warnings /usr/local/bin/vibe` and
+ * `python3 -m vibe` do. Option values (`-w vibe`, `--workspace vibe`,
+ * `-d …/vibe`) and later positional path arguments (`node build.js
+ * /srv/projects/vibe`) are never the command and must never count as agents.
  */
 function argvNamesWorkerMatch(value: string): string | null {
+  const tokens = value.trim().split(/\s+/).filter((token) => token.length > 0);
   for (const name of WORKER_NAMES) {
+    if (EXACT_WORKER_NAMES.has(name)) {
+      const command = tokens.slice(1).find((token) => !token.startsWith("-"));
+      if (command !== undefined && baseName(command) === name) return name;
+      continue;
+    }
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (new RegExp(`(^|/|\\s)${escaped}([-_./]|\\s|$)`).test(value)) return name;
   }
