@@ -29,10 +29,14 @@ const ENV_KEYS = [
   "USAGE_AXI_OPENCODE_BIN",
   "USAGE_AXI_AGENT_CEILING",
   "USAGE_AXI_SUITE_BUSY",
+  "USAGE_AXI_VIBE_HOME",
 ];
 
 export function clearUsageEnv(): void {
   for (const key of ENV_KEYS) delete process.env[key];
+  // Keep the vibe metadata source hermetic in tests unless a test points it at
+  // its own synthetic $VIBE_HOME fixture.
+  process.env["USAGE_AXI_VIBE_HOME"] = missingFixture();
 }
 
 export function fixture(name: string): string {

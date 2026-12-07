@@ -17,6 +17,7 @@ export type SourceId =
   | "openusage"
   | "quota-axi"
   | "opencode-catalog"
+  | "mistral-vibe"
   | "machine";
 
 export type WindowKind =
@@ -112,7 +113,7 @@ export type ProviderQuota = {
   provider: ProviderId;
   label: string;
   /** Which usage adapter supplied the identity and windows. */
-  source: "openusage" | "quota-axi";
+  source: "openusage" | "quota-axi" | "mistral-vibe";
   plan?: string;
   windows: QuotaWindow[];
   quotaSemantics: QuotaSemantics;

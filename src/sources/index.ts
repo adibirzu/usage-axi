@@ -10,6 +10,7 @@ import type {
 import { loadOpenUsage } from "./openusage.js";
 import { loadOpencodeCatalog } from "./opencode-catalog.js";
 import { loadQuotaAxi } from "./quota-axi.js";
+import { loadMistralVibe } from "./mistral-vibe.js";
 import { measureMachine } from "./machine.js";
 import { buildRoutingReport } from "../routing.js";
 
@@ -147,10 +148,11 @@ export async function collectUsage(options: CollectOptions): Promise<CollectResu
   // children; taking the ps snapshots first removes the race entirely, and the
   // probe-tree exclusion in `measureMachine` remains as a second guard.
   const machine = await measureMachine();
-  const [openusage, quotaAxi, catalog] = await Promise.all([
+  const [openusage, quotaAxi, catalog, mistralVibe] = await Promise.all([
     loadOpenUsage(options.force),
     loadQuotaAxi(),
     loadOpencodeCatalog(),
+    loadMistralVibe(),
   ]);
 
   const reports: SourceReport[] = [];
@@ -178,6 +180,15 @@ export async function collectUsage(options: CollectOptions): Promise<CollectResu
         }
       : { source: "opencode-catalog", status: "unavailable", detail: catalog.reason },
   );
+  reports.push(
+    mistralVibe.ok
+      ? {
+          source: "mistral-vibe",
+          status: "available",
+          detail: `plan=${mistralVibe.provider.plan ?? "unknown"} models=${mistralVibe.provider.pools?.[0]?.modelCount ?? 0} windows=${mistralVibe.provider.windows.length}`,
+        }
+      : { source: "mistral-vibe", status: "unavailable", detail: mistralVibe.reason },
+  );
   reports.push({
     source: "machine",
     status: "available",
@@ -188,6 +199,12 @@ export async function collectUsage(options: CollectOptions): Promise<CollectResu
   const quotaAxiProviders = quotaAxi.ok ? quotaAxi.providers : [];
   const opencodePools = catalog.ok ? catalog.pools : null;
   let providers = mergeProviders(openusageProviders, quotaAxiProviders, opencodePools);
+
+  // The mistral provider has no OpenUsage/quota-axi counterpart, so it joins the
+  // merged report directly; a failed adapter stays visible in sources[] only.
+  if (mistralVibe.ok && !providers.some((provider) => provider.provider === "mistral")) {
+    providers.push(mistralVibe.provider);
+  }
 
   if (options.providers?.length) {
     const wanted = new Set(options.providers);

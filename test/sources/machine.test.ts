@@ -290,3 +290,29 @@ describe("llama slots", () => {
     expect(machine.llamaSlotFree).toBe(true);
   });
 });
+
+describe("vibe worker names match exactly only", () => {
+  it("counts vibe and mistral-vibe basenames but not vibe-app-server or vibe-kanban", () => {
+    const comm = [
+      "  100     1    1024 /Users/adrianb/.local/bin/vibe",
+      "  200     1    1024 /usr/local/bin/vibe-app-server",
+      "  300     1    1024 /usr/local/bin/vibe-kanban",
+      "  400     1    1024 /usr/local/bin/mistral-vibe",
+      "  500     1    1024 /usr/local/bin/mistral-vibe-worker",
+    ].join("\n");
+    const fleet = readFleet(comm, "");
+    expect(fleet.agents).toBe(2);
+    expect(fleet.roots.map((root) => root.match).sort()).toEqual(["mistral-vibe", "vibe"]);
+  });
+
+  it("matches vibe in interpreter argv only as a whole word, never as a prefix", () => {
+    const comm = ["  100     1    1024 node", "  200     1    1024 node"].join("\n");
+    const argv = [
+      "  100 node /Users/adrianb/.local/bin/vibe",
+      "  200 node /opt/tools/vibe-app-server serve",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    expect(fleet.agents).toBe(1);
+    expect(fleet.roots).toEqual([{ pid: 100, comm: "node", match: "vibe", via: "argv" }]);
+  });
+});

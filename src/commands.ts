@@ -69,6 +69,7 @@ function buildDoctorChecks(
   const openusage = reports.find((report) => report.source === "openusage");
   const quotaAxi = reports.find((report) => report.source === "quota-axi");
   const catalog = reports.find((report) => report.source === "opencode-catalog");
+  const mistralVibe = reports.find((report) => report.source === "mistral-vibe");
 
   const usageOk = openusage?.status === "available" || quotaAxi?.status === "available";
   checks.push({
@@ -92,6 +93,11 @@ function buildDoctorChecks(
     check: "opencode-catalog",
     status: catalog?.status === "available" ? "ok" : "warn",
     detail: catalog?.detail ?? "unknown",
+  });
+  checks.push({
+    check: "mistral-vibe",
+    status: mistralVibe?.status === "available" ? "ok" : "warn",
+    detail: mistralVibe?.detail ?? "unknown",
   });
   checks.push({
     check: "machine",

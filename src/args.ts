@@ -17,10 +17,13 @@ const KNOWN_PROVIDERS = new Set([
   "zai",
   "agy",
   "opencode",
+  "mistral",
 ]);
 
 const PROVIDER_ALIASES: Record<string, string> = {
   antigravity: "agy",
+  vibe: "mistral",
+  "mistral-vibe": "mistral",
 };
 
 function parseProviders(value: string): string[] {
@@ -37,7 +40,7 @@ function parseProviders(value: string): string[] {
   const unknown = providers.filter((provider) => !KNOWN_PROVIDERS.has(provider));
   if (unknown.length) {
     throw new AxiError(`unknown provider: ${unknown.join(", ")}`, "VALIDATION_ERROR", [
-      "Supported providers: claude, codex, cursor, copilot, grok, kimi, zai, agy, opencode",
+      "Supported providers: claude, codex, cursor, copilot, grok, kimi, zai, agy, opencode, mistral",
     ]);
   }
   return providers;

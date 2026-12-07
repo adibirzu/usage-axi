@@ -9,7 +9,7 @@ import {
   tempDir,
   writeJson,
 } from "./support/harness.js";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 afterEach(() => {
@@ -30,6 +30,8 @@ function selectorsEnv(): Record<string, string> {
     USAGE_AXI_QUOTA_AXI_JSON: fixture("quota-axi-mac-20260913.json"),
     USAGE_AXI_OPENCODE_MODELS: fixture("opencode-models-mac-20260913.txt"),
     USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+    // Keep the vibe metadata source hermetic unless a test sets its own home.
+    USAGE_AXI_VIBE_HOME: missingFixture(),
   };
 }
 
@@ -132,7 +134,7 @@ describe("machine, sources, doctor", () => {
     Object.assign(process.env, selectorsEnv());
     const payload = JSON.parse(await runCli(["sources", "--json"]));
     const names = payload.sources.map((source: { source: string }) => source.source);
-    expect(names).toEqual(["openusage", "quota-axi", "opencode-catalog", "machine"]);
+    expect(names).toEqual(["openusage", "quota-axi", "opencode-catalog", "mistral-vibe", "machine"]);
   });
 
   it("reports doctor checks and fails when no source is available", async () => {
@@ -146,5 +148,67 @@ describe("machine, sources, doctor", () => {
     process.env["USAGE_AXI_OPENCODE_MODELS"] = missingFixture();
     await runCli(["doctor", "--json"]);
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("mistral provider wiring", () => {
+  function vibeHomeEnv(): Record<string, string> {
+    const { dir } = tempDir("usage-axi-vibe-");
+    const home = join(dir, "vibe-home");
+    mkdirSync(join(home, "logs", "session", "unified", "s1"), { recursive: true });
+    writeJson(home, "whoami_cache.json", {
+      "oidc:v1:test": {
+        format: 3,
+        stored_at_timestamp: 1796655701,
+        payload: {
+          plan_type: "chat",
+          plan_name: "FREE",
+          has_paid_vibe_entitlement: false,
+          customer_id: "fake-customer-id-value",
+          api_base: "https://api.mistral.ai",
+        },
+      },
+    });
+    writeJson(home, "model_catalog_cache.json", {
+      "oidc:v1:test": {
+        stored_at_timestamp: 1796653478,
+        payload: { models: [{ id: "mistral-large-4-0", publisher: "mistral" }] },
+      },
+    });
+    writeFileSync(join(home, "config.toml"), 'active_model = "mistral-large-4-0"\n');
+    writeJson(join(home, "logs", "session", "unified", "s1"), "meta.json", {
+      session_id: "s1",
+      config: { model_name: "mistral-large-4-0" },
+      context_tokens: 1234,
+    });
+    return { USAGE_AXI_VIBE_HOME: home };
+  }
+
+  it("accepts mistral and its vibe aliases as provider filters", async () => {
+    Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
+    for (const name of ["mistral", "vibe", "mistral-vibe"]) {
+      const payload = JSON.parse(await runCli(["--json", "--provider", name]));
+      expect(payload.providers.map((item: { provider: string }) => item.provider)).toEqual(["mistral"]);
+    }
+  });
+
+  it("reports the FREE plan with unknown headroom and no credentials in --json", async () => {
+    Object.assign(process.env, selectorsEnv(), vibeHomeEnv());
+    const payload = JSON.parse(await runCli(["--json", "--full", "--provider", "mistral"]));
+    const mistral = payload.providers[0];
+    expect(mistral.plan).toBe("FREE");
+    expect(mistral.source).toBe("mistral-vibe");
+    expect(mistral.state.status).toBe("fresh");
+    expect(mistral.windows).toEqual([]);
+    expect(mistral.quotaSemantics.status).toBe("unknown");
+    expect(JSON.stringify(payload)).not.toContain("fake-customer-id-value");
+    expect(JSON.stringify(payload)).not.toContain("customer_id");
+  });
+
+  it("keeps mistral-vibe visible in sources even when its home is unreadable", async () => {
+    Object.assign(process.env, selectorsEnv());
+    const payload = JSON.parse(await runCli(["sources", "--json"]));
+    const vibe = payload.sources.find((source: { source: string }) => source.source === "mistral-vibe");
+    expect(vibe.status).toBe("unavailable");
   });
 });
