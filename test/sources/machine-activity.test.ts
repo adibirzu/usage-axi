@@ -67,7 +67,7 @@ const processes = [
   "59 58 32 S 0:00.00 codex",
 ].join("\n");
 
-async function probe(orca?: string) {
+async function probe(orca?: string, snapshot = processes) {
   const { dir, cleanup } = tempDir();
   try {
     vi.stubEnv("PATH", dir);
@@ -77,8 +77,8 @@ async function probe(orca?: string) {
       writeFileSync(join(dir, name), "#!/bin/sh\n" + script, { mode: 0o755 });
     executable("ps", `case "$*" in
       *args=*) echo '53 codex private-prompt' ;;
-      *) if test -f "$PATH/first"; then echo '${processes.replace("0:59.99", "1:00.08")}';
-         else : > "$PATH/first"; echo '${processes}'; fi ;;
+      *) if test -f "$PATH/first"; then echo '${snapshot.replace("0:59.99", "1:00.08")}';
+         else : > "$PATH/first"; echo '${snapshot}'; fi ;;
     esac`);
     if (orca) executable("orca", orca);
     return await measureMachine();
@@ -163,4 +163,146 @@ it("keeps activity metadata on a machine fixture and drops private fields", asyn
   } finally {
     cleanup();
   }
+});
+
+function structuredProbe(snapshot: string, agent: string, states: string[]) {
+  const reply = (worktrees: unknown[]) => JSON.stringify({ ok: true, result: { worktrees } });
+  const status = states.map((state, i) => ({
+    worktreeId: String(i), agents: [{ orcaSessionId: `chat-${i}`, state }],
+  }));
+  const memory = states.map((_, i) => ({
+    worktreeId: String(i), chats: [{ agentSessionId: `chat-${i}`, agent }],
+  }));
+  return probe(`case "$1" in
+    worktree) echo '${reply(status)}' ;;
+    diagnostics) echo '${reply(memory)}' ;;
+    *) exit 1 ;;
+  esac`, snapshot);
+}
+
+const twoStreams = [
+  "70 1 32 S 0:00.00 orca-provider-exec",
+  "71 70 32 S 0:00.00 agy",
+  "72 1 32 S 0:00.00 orca-provider-exec",
+  "73 72 32 S 0:00.00 agy",
+].join("\n");
+
+it("counts both quiet structured streams when both live chats are working", async () => {
+  const machine = await structuredProbe(twoStreams, "antigravity", ["working", "working"]);
+  expect(machine).toMatchObject({
+    agents: 2, idleAgents: 0,
+    roots: [
+      { pid: 71, state: "active", stateReason: "orca-working" },
+      { pid: 73, state: "active", stateReason: "orca-working" },
+    ],
+  });
+});
+
+it("respects unanimous completion even if a structured process wakes up", async () => {
+  const machine = await structuredProbe(twoStreams.replace("71 70 32 S", "71 70 32 R"), "antigravity", ["done", "done"]);
+  expect(machine).toMatchObject({
+    agents: 0, idleByAdapter: { agy: 2 },
+    roots: [{ pid: 71, stateReason: "orca-done" }, { pid: 73, stateReason: "orca-done" }],
+  });
+});
+
+it.each([
+  { cause: "mixed states", states: ["working", "done"] },
+  { cause: "missing state", states: ["working", "unknown"] },
+  { cause: "too few chats", states: ["working"] },
+  { cause: "too many chats", states: ["working", "working", "working"] },
+])("uses OS evidence for structured workers with $cause", async ({ states }) => {
+  const machine = await structuredProbe(twoStreams.replace("73 72 32 S", "73 72 32 R"), "antigravity", states);
+  expect(machine).toMatchObject({
+    agents: 1, idleAgents: 1,
+    roots: [
+      { pid: 71, state: "idle", stateReason: "quiet" },
+      { pid: 73, state: "active", stateReason: "runnable" },
+    ],
+  });
+});
+
+it("matches a wrapped Cursor chat without assigning it to standalone cursor-agent", async () => {
+  const machine = await structuredProbe([
+    "80 1 32 S 0:00.00 orca-provider-exec",
+    "81 80 32 S 0:00.00 zsh",
+    "82 81 32 S 0:00.00 cursor-agent",
+    "83 1 32 S 0:00.00 cursor-agent",
+  ].join("\n"), "cursor", ["active"]);
+  expect(machine).toMatchObject({
+    agents: 1,
+    roots: [
+      { pid: 82, state: "active", stateReason: "orca-active" },
+      { pid: 83, state: "idle", stateReason: "idle-orphan" },
+    ],
+  });
+});
+
+it("keeps a pane active when either the main or aggregate agent is working", async () => {
+  const agents = [
+    { paneKey: "a", state: "done", mainAgent: { state: "working" } },
+    { paneKey: "b", state: "active", mainAgent: { state: "idle" } },
+  ];
+  const sessions = [{ paneKey: "a", pid: 51 }, { paneKey: "b", pid: 54 }];
+  const machine = await probe(`case "$1" in
+    worktree) echo '${JSON.stringify({ result: { worktrees: [{ worktreeId: "w", agents }] } })}' ;;
+    diagnostics) echo '${JSON.stringify({ result: { worktrees: [{ worktreeId: "w", sessions }] } })}' ;;
+  esac`);
+  expect(machine.roots?.slice(0, 2)).toMatchObject([
+    { pid: 53, state: "active", stateReason: "orca-working" },
+    { pid: 54, state: "active", stateReason: "orca-active" },
+  ]);
+});
+
+it("rejects arrays as idleByAdapter fixture data", async () => {
+  const { dir, cleanup } = tempDir();
+  try {
+    const file = join(dir, "snapshot.json");
+    writeFileSync(file, JSON.stringify({ idleByAdapter: [] }));
+    vi.stubEnv("USAGE_AXI_MACHINE_JSON", file);
+    expect((await measureMachine()).idleByAdapter).toBeNull();
+  } finally {
+    cleanup();
+  }
+});
+
+it("ignores service heartbeats with spaced paths and flags before --service", () => {
+  const comm = [
+    "90 1 32 S 0:00.00 opencode",
+    "91 90 32 R 0:02.30 /opt/My Tools/opencode",
+    "92 1 32 S 0:00.00 opencode",
+    "93 92 32 R 0:02.30 opencode",
+  ].join("\n");
+  const argv = "91 /opt/My Tools/opencode serve --service\n93 opencode serve --port 1234 --service";
+  expect(readFleet(comm, argv)).toMatchObject({ agents: 0, idleByAdapter: { opencode: 2 } });
+});
+
+it("ignores runnable and CPU-active orphan services while retaining their active tools", () => {
+  const comm = [
+    "100 1 32 R 0:00.00 opencode",
+    "101 1 32 S 0:00.00 opencode",
+    "102 1 32 R 0:00.00 opencode",
+    "103 102 32 R 0:00.00 git",
+  ].join("\n");
+  const later = comm.replace("101 1 32 S 0:00.00", "101 1 32 S 0:00.30");
+  const argv = [100, 101, 102].map((pid) => `${pid} opencode serve --service`).join("\n");
+  expect(readFleet(comm, argv, new Set(), later)).toMatchObject({
+    agents: 1, totalAgents: 3, procs: 4,
+    roots: [
+      { pid: 100, state: "idle", stateReason: "idle-orphan" },
+      { pid: 101, state: "idle", stateReason: "idle-orphan" },
+      { pid: 102, state: "active", stateReason: "active-descendant" },
+    ],
+  });
+});
+
+it("keeps real worker turns that mention service syntax or use a different option", () => {
+  const argv = [
+    "111 /opt/My Tools/opencode run explain /bin/opencode serve --service",
+    "112 opencode serve --service-name example",
+    "113 opencode run serve --service",
+    "114 opencode serve -- --service",
+  ].join("\n");
+  const comm = [111, 112, 113, 114].map((pid) => `${pid} 1 32 R 0:00.00 opencode`).join("\n");
+  expect(readFleet(comm, argv).agents).toBe(4);
 });
