@@ -16,16 +16,34 @@ agent-ergonomic CLIs - see [axi.md](https://axi.md/).
   provider OpenUsage reports with zero windows (an empty or failed refresh) is treated as
   lacking and filled from quota-axi.
 - **opencode-catalog** splits `opencode models` into the `opencode-go` and `opencode` pools.
-- **machine** measures the invocation-root agent count (firstmate adapter-basename / argv
-  matching, then collapsing matching descendants of a matching ancestor so one harness
-  invocation counts once, excluding Cursor private-worker / worker-start daemons and
-  usage-axi's own transient probe processes), the agent ceiling, 1-minute load per core,
-  free-memory percent (macOS `memory_pressure -Q` free percent, else `vm_stat`
-  free+speculative; Linux `MemAvailable`), and whether a test suite is running. `machine --json`
-  lists every counted worker root in `roots[]` (pid, `comm` basename, matched adapter, and whether
-  it matched via `comm` or `argv`), so `agents` is auditable. This diverges from
-  `fm_capacity_fleet_totals`, which still counts each matching process. No launch arguments
-  beyond the matched adapter name are emitted.
+- **machine** reports active worker invocations, the configured ceiling, one-minute load per core,
+  free memory, suite availability and local inference slots. macOS uses `memory_pressure -Q`
+  with a `vm_stat` fallback. Linux uses `MemAvailable`.
+
+### Worker activity
+
+Compare `machine.agents` with `agentCeiling`. Each invocation counts once even when a
+wrapper launches another matching process. Firstmate still counts matching processes.
+`totalAgents = agents + idleAgents` and `idleByAdapter` groups idle invocations.
+`excludedHelpers` counts ChatGPT internal worker roots outside that total. The probe tree
+and Cursor worker daemons are also excluded. Each entry in `roots` shows the PID,
+executable basename, adapter, match source (`via`), `state` (`active` or `idle`) and
+`stateReason`. The output omits arguments, prompts and session IDs.
+
+On an Orca host, two parallel local CLI reads (1.2 seconds each) join seven days of
+workspace activity to terminal ancestors by worktree and pane. A structured chat
+without a terminal PID must match a live chat ID and a unique provider process for
+that adapter. Orca `working` and `active` count even while waiting for a model at
+zero CPU. Orca `done` and `idle` release the slot.
+
+If Orca is unavailable or the match is ambiguous, a runnable worker or descendant
+tool, or at least 20 ms of CPU time gained between samples about 250 ms apart,
+counts as active. The OpenCode background service itself does not establish tool
+activity. Quiet roots stay visible, including detached processes with parent PID 1.
+This estimate can miss a quiet stream outside Orca or catch a brief background task.
+Linux `ps` CPU time has whole-second precision. Open sockets alone do not count.
+A failed process snapshot yields null counts. Old snapshots without activity fields
+retain the invocation count and show `unmeasured`.
 
 usage-axi is data only. It reports routing evidence and declarative fallback policy but never
 selects or switches a route, recommends, proxies, logs in, refreshes credentials, or writes
@@ -92,7 +110,7 @@ Exit codes: `0` success, `1` no provider returned data, `2` usage error.
     "pools": [{ "id": "opencode-go", "label": "OpenCode Go", "provider": "opencode", "windowIds": ["session", "weekly", "monthly"], "modelCount": 27 }],
     "state": { "status": "fresh", "stale": false }
   }],
-  "machine": { "agents": 18, "agentCeiling": 10, "loadPerCore": 0.14, "memoryFreePct": 46.9, "suiteSlotFree": true }
+  "machine": { "agents": 2, "totalAgents": 5, "idleAgents": 3, "idleByAdapter": { "codex": 3 }, "excludedHelpers": 1, "agentCeiling": 10, "loadPerCore": 0.14, "memoryFreePct": 46.9, "suiteSlotFree": true }
 }
 ```
 

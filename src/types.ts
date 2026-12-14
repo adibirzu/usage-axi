@@ -136,8 +136,13 @@ export type ProviderQuota = {
   attempts?: SourceAttempt[];
 };
 
+export const ROOT_REASONS = [
+  "orca-working", "orca-active", "orca-done", "orca-idle",
+  "runnable", "cpu-delta", "active-descendant", "idle-orphan", "quiet", "unmeasured",
+] as const;
+
 /**
- * One process counted as a fleet agent root, so `machine.agents` is auditable.
+ * One active or idle worker invocation.
  * `comm` is the executable basename; `match` is the adapter name that matched
  * (via the basename directly, or via the argv when the basename is a bare
  * node/python interpreter). No argv content beyond the matched adapter name is
@@ -148,11 +153,18 @@ export type AgentRoot = {
   comm: string;
   match: string;
   via: "comm" | "argv";
+  state: "active" | "idle";
+  stateReason: (typeof ROOT_REASONS)[number];
 };
 
 /** Machine capacity, measured locally and never cached. */
 export type MachineCapacity = {
+  /** Active invocations charged against agentCeiling. */
   agents: number | null;
+  totalAgents: number | null;
+  idleAgents: number | null;
+  excludedHelpers: number | null;
+  idleByAdapter: Record<string, number> | null;
   agentCeiling: number;
   loadPerCore: number | null;
   memoryFreePct: number | null;
@@ -166,7 +178,7 @@ export type MachineCapacity = {
   llamaSlotsTotal?: number | null;
   llamaSlotsBusy?: number | null;
   llamaSlotFree?: boolean | null;
-  /** Additive: the counted roots behind `agents`, in ps snapshot order. */
+  /** Active and idle roots in ps snapshot order, excluding helpers. */
   roots?: AgentRoot[];
 };
 

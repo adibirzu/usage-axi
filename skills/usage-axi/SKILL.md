@@ -32,8 +32,9 @@ remaining quota, or model pools, or when a router needs the quota-axi JSON contr
 3. Pass `--provider claude,cursor` to scope providers, and `--force` to bypass OpenUsage's
    five-minute cache and refresh now.
 4. Run `npx -y usage-axi machine` for the capacity verdict used by agent admission:
-   `agents` against `agentCeiling`, `loadPerCore`, `memoryFreePct`, `suiteSlotFree`,
+   active `agents` against `agentCeiling`, `loadPerCore`, `memoryFreePct`, `suiteSlotFree`,
    and local inference slots (`llamaSlotsBusy`/`llamaSlotsTotal`, configured ceiling `llamaParallel`).
+   Check `totalAgents`, `idleAgents`, `idleByAdapter`, `excludedHelpers` and each root’s `state` and `stateReason` to audit the count.
    Before raising another OpenCode/local-qwen agent, refuse when `llamaSlotFree` is false.
 5. Run `npx -y usage-axi sources` to see which adapter served which provider and how fresh it is.
 6. Run `npx -y usage-axi doctor` to check source availability; exit 1 means no usage source was available.
@@ -54,7 +55,7 @@ usage: usage-axi [command] [flags]
 commands[4]:
   (none)=quota, machine, sources, doctor
 flags[5]:
-  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode>, --json, --full, --force, --help, -v/--version
+  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,mistral>, --json, --full, --force, --help, -v/--version
 examples:
   usage-axi
   usage-axi --json --full
@@ -67,15 +68,13 @@ examples:
 usage: usage-axi machine [flags]
 description:
   Report local agents, agent ceiling, 1-minute load per core, memory free percent, and suite slot.
-  agents counts invocation roots: a process whose command basename is a firstmate adapter
-  (claude, codex, opencode, pi, pi-signed, grok, kimi, cline, cursor-agent, copilot, muse, agy),
-  or begins with one followed by -/_/., or - for a bare node/python - whose argv names an
-  adapter. Matching descendants of a matching ancestor collapse to one invocation (a Codex
-  node wrapper, codex binary, and codex-code-mode-host count as 1). Cursor private-worker /
-  worker-start daemons are not task sessions and are excluded; a standalone cursor-agent is
-  counted. usage-axi's own transient probes are excluded. This diverges from
-  fm_capacity_fleet_totals, which still counts each matching process. machine --json prints
-  roots: every counted pid with its comm basename and matched adapter.
+  agents counts active worker invocations against agentCeiling. Matching descendants
+  collapse into one root. Cursor worker daemons and our probe tree are excluded.
+  totalAgents includes idleAgents. idleByAdapter groups idle roots by adapter.
+  excludedHelpers counts excluded desktop helper roots. roots records pid, comm basename,
+  matched adapter, via, state and stateReason for each active or idle invocation.
+  Orca working sessions count even at zero CPU. Unmatched roots use process activity.
+  Firstmate still counts each matching process.
   Set USAGE_AXI_MACHINE_PS_COMM and USAGE_AXI_MACHINE_PS_ARGV to two ps snapshot files
   (ps -ax -o pid=,ppid=,rss=,comm= and ps -ax -o pid=,args=) to replay a captured machine.
   memoryFreePct is the OS free-memory reading: macOS memory_pressure -Q free percent (falling back

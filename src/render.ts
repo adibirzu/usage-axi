@@ -136,8 +136,8 @@ export function renderMachineToon(machine: MachineCapacity, binPath: string): st
     encode({ machine }),
     renderHelp([
       "machine is measured live and never cached",
-      "agents counts invocation roots (matching descendants collapse; Cursor private-worker/worker-start daemons excluded), not each matching process",
-      "roots lists every counted pid with its comm basename and matched adapter, so agents is auditable",
+      "agents counts active worker invocations against agentCeiling. totalAgents includes idleAgents",
+      "roots includes state and stateReason for each invocation. idleByAdapter groups idle roots. excludedHelpers counts desktop helpers",
       "memoryFreePct is macOS memory_pressure -Q free percent, else vm_stat free+speculative; Linux MemAvailable",
       "suiteSlotFree is true when no test suite is running",
       "Pass `--json` for the machine object without TOON framing",
