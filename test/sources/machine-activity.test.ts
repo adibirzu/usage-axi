@@ -277,6 +277,29 @@ it("ignores service heartbeats with spaced paths and flags before --service", ()
   expect(readFleet(comm, argv)).toMatchObject({ agents: 0, idleByAdapter: { opencode: 2 } });
 });
 
+it("uses the full executable path when a parent directory starts with opencode and a space", () => {
+  const executable = "/opt/opencode builds/opencode";
+  const comm = [
+    `94 1 32 R 0:00.00 ${executable}`,
+    `95 1 32 R 0:00.00 ${executable}`,
+    `96 1 32 R 0:00.00 ${executable}`,
+    "97 96 32 R 0:00.00 git",
+  ].join("\n");
+  const argv = [
+    `94 ${executable} serve --service`,
+    `95 ${executable} run "opencode serve --service"`,
+    `96 ${executable} serve --service`,
+  ].join("\n");
+  expect(readFleet(comm, argv)).toMatchObject({
+    agents: 2, idleAgents: 1,
+    roots: [
+      { pid: 94, state: "idle", stateReason: "idle-orphan" },
+      { pid: 95, state: "active", stateReason: "runnable" },
+      { pid: 96, state: "active", stateReason: "active-descendant" },
+    ],
+  });
+});
+
 it("ignores runnable and CPU-active orphan services while retaining their active tools", () => {
   const comm = [
     "100 1 32 R 0:00.00 opencode",
