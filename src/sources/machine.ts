@@ -301,12 +301,14 @@ export function processTreePids(commSnapshot: string | null, rootPid: number): S
 
 type Invocation = Pick<AgentRoot, "pid" | "comm" | "match" | "via">;
 
-function isOpenCodeService(args: string): boolean {
+function isOpenCodeService(args: string, comm: string): boolean {
   // ps flattens argv, so the executable path may contain spaces. Inspect only
   // the first command, even when a run prompt mentions another invocation.
-  const executable = args.match(/^(?:opencode|.*?\/opencode)(?=\s)/);
+  const executable = args.startsWith(comm) && (args.length === comm.length || /\s/.test(args[comm.length]))
+    ? comm
+    : args.match(/^(?:opencode|.*?\/opencode)(?=\s)/)?.[0];
   if (!executable) return false;
-  const [command, ...options] = args.slice(executable[0].length).trim().split(/\s+/);
+  const [command, ...options] = args.slice(executable.length).trim().split(/\s+/);
   if (command !== "serve") return false;
   for (const option of options) {
     if (option === "--") break;
@@ -316,7 +318,7 @@ function isOpenCodeService(args: string): boolean {
 }
 
 function activity(row: ProcessRow, later: ProcessRow | undefined, args?: string): "runnable" | "cpu-delta" | undefined {
-  if (baseName(row.comm) === "opencode" && args && isOpenCodeService(args)) return;
+  if (baseName(row.comm) === "opencode" && args && isOpenCodeService(args, row.comm)) return;
   if (row.stat?.startsWith("R")) return "runnable";
   if (!later || later.ppid !== row.ppid || later.comm !== row.comm) return;
   if (later.stat?.startsWith("R")) return "runnable";
