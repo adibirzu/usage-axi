@@ -89,7 +89,7 @@ describe("worker-root agent counting", () => {
     ].join("\n");
     const fleet = readFleet(comm, argv);
     expect(fleet.agents).toBe(1);
-    expect(fleet.roots).toEqual([{ pid: 100, comm: "node", match: "codex", via: "argv" }]);
+    expect(fleet.roots).toEqual([{ pid: 100, comm: "node", match: "codex", via: "argv", state: "active", stateReason: "unmeasured" }]);
     expect(fleet.procs).toBe(3);
   });
 
@@ -110,7 +110,7 @@ describe("worker-root agent counting", () => {
     ].join("\n");
     const fleet = readFleet(comm, argv);
     expect(fleet.agents).toBe(1);
-    expect(fleet.roots).toEqual([{ pid: 200, comm: "cursor-agent", match: "cursor-agent", via: "comm" }]);
+    expect(fleet.roots).toEqual([{ pid: 200, comm: "cursor-agent", match: "cursor-agent", via: "comm", state: "active", stateReason: "unmeasured" }]);
   });
 
   it("returns null when the comm snapshot could not be read", () => {
@@ -178,9 +178,9 @@ describe("fleet reading invocation-root goldens", () => {
     expect(machine.roots).toHaveLength(snapshot.meta.golden.agents);
     expect(machine.roots?.some((root) => root.match === "opencode")).toBe(true);
     expect(machine.roots?.some((root) => root.match === "grok" && root.comm === "grok")).toBe(true);
-    // Identity only: pid, basename, adapter, matching channel. Never argv body.
+    // Only identity and activity evidence. Never argv body.
     for (const root of machine.roots ?? []) {
-      expect(Object.keys(root).sort()).toEqual(["comm", "match", "pid", "via"]);
+      expect(Object.keys(root).sort()).toEqual(["comm", "match", "pid", "state", "stateReason", "via"]);
     }
   });
 
@@ -313,7 +313,7 @@ describe("vibe worker names match exactly only", () => {
     ].join("\n");
     const fleet = readFleet(comm, argv);
     expect(fleet.agents).toBe(1);
-    expect(fleet.roots).toEqual([{ pid: 100, comm: "node", match: "vibe", via: "argv" }]);
+    expect(fleet.roots).toEqual([{ pid: 100, comm: "node", match: "vibe", via: "argv", state: "active", stateReason: "unmeasured" }]);
   });
 
   it("never counts a flag value or path argument ending in vibe as an agent", () => {
@@ -354,6 +354,6 @@ describe("vibe worker names match exactly only", () => {
     const fleet = readFleet(comm, argv);
     // Only pid 400 runs vibe as its command; the rest pass vibe as a flag
     // value or a positional path argument.
-    expect(fleet.roots).toEqual([{ pid: 400, comm: "node", match: "vibe", via: "argv" }]);
+    expect(fleet.roots).toEqual([{ pid: 400, comm: "node", match: "vibe", via: "argv", state: "active", stateReason: "unmeasured" }]);
   });
 });
