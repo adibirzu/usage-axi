@@ -31,15 +31,17 @@ executable basename, adapter, match source (`via`), `state` (`active` or `idle`)
 `stateReason`. The output omits arguments, prompts and session IDs.
 
 On an Orca host, two parallel local CLI reads (1.2 seconds each) join seven days of
-workspace activity to terminal ancestors by worktree and pane. A structured chat
-without a terminal PID must match a live chat ID and a unique provider process for
-that adapter. Orca `working` and `active` count even while waiting for a model at
-zero CPU. Orca `done` and `idle` release the slot.
+workspace activity to terminal ancestors by worktree and pane. For structured chats
+without terminal PIDs, each adapter's live chats must agree on state and match the
+number of worker roots under Orca provider processes, including shell wrappers.
+If either the aggregate or main agent is `working` or `active`, the worker keeps
+its slot even at zero CPU. Otherwise `done` and `idle` release the slot.
 
 If Orca is unavailable or the match is ambiguous, a runnable worker or descendant
 tool, or at least 20 ms of CPU time gained between samples about 250 ms apart,
-counts as active. The OpenCode background service itself does not establish tool
-activity. Quiet roots stay visible, including detached processes with parent PID 1.
+counts as active. OpenCode service heartbeats are ignored even after detachment.
+Active tools under a service still count. Quiet roots stay visible, including
+detached processes with parent PID 1.
 This estimate can miss a quiet stream outside Orca or catch a brief background task.
 Linux `ps` CPU time has whole-second precision. Open sockets alone do not count.
 A failed process snapshot yields null counts. Old snapshots without activity fields

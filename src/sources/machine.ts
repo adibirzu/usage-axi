@@ -301,7 +301,22 @@ export function processTreePids(commSnapshot: string | null, rootPid: number): S
 
 type Invocation = Pick<AgentRoot, "pid" | "comm" | "match" | "via">;
 
-function activity(row: ProcessRow, later?: ProcessRow): "runnable" | "cpu-delta" | undefined {
+function isOpenCodeService(args: string): boolean {
+  // ps flattens argv, so the executable path may contain spaces. Inspect only
+  // the first command, even when a run prompt mentions another invocation.
+  const executable = args.match(/^(?:opencode|.*?\/opencode)(?=\s)/);
+  if (!executable) return false;
+  const [command, ...options] = args.slice(executable[0].length).trim().split(/\s+/);
+  if (command !== "serve") return false;
+  for (const option of options) {
+    if (option === "--") break;
+    if (option === "--service") return true;
+  }
+  return false;
+}
+
+function activity(row: ProcessRow, later: ProcessRow | undefined, args?: string): "runnable" | "cpu-delta" | undefined {
+  if (baseName(row.comm) === "opencode" && args && isOpenCodeService(args)) return;
   if (row.stat?.startsWith("R")) return "runnable";
   if (!later || later.ppid !== row.ppid || later.comm !== row.comm) return;
   if (later.stat?.startsWith("R")) return "runnable";
@@ -378,10 +393,8 @@ export function readFleet(
       if (rootPids.has(current)) {
         residentKb += row.rss;
         procs += 1;
-        if (row.pid !== current && activity(row, later.get(row.pid))) {
-          const service = baseName(row.comm) === "opencode" &&
-            /^(?:\S+\/)?opencode\s+serve\s+--service(?:\s|$)/.test(argv.get(row.pid) ?? "");
-          if (!service) descendants.add(current);
+        if (row.pid !== current && activity(row, later.get(row.pid), argv.get(row.pid))) {
+          descendants.add(current);
         }
         break;
       }
@@ -389,7 +402,13 @@ export function readFleet(
     }
   }
 
-  const structured = workers.filter(({ pid }) => providers.has(parent.get(pid)!));
+  const structured = new Map<string, Set<number>>();
+  for (const { pid, match } of workers) {
+    if (!hasAncestorIn(pid, parent, providers)) continue;
+    const group = structured.get(match) ?? new Set<number>();
+    group.add(pid);
+    structured.set(match, group);
+  }
   const idleByAdapter: Record<string, number> = {};
   let idleAgents = 0;
   const roots = workers.map((worker): AgentRoot => {
@@ -401,14 +420,16 @@ export function readFleet(
       session = orca?.panes.get(ancestor);
       ancestor = parent.get(ancestor);
     }
-    if (!session && providers.has(row.ppid) && structured.filter((w) => w.match === match).length === 1) {
-      session = orca?.chats.get(match);
+    const chat = orca?.chats.get(match);
+    const group = structured.get(match);
+    if (!session && chat && group?.has(pid) && group.size === chat.count) {
+      session = chat.state;
     }
     if (session === "working" || session === "active") {
       return { ...worker, state: "active", stateReason: `orca-${session}` };
     }
     if (!session) {
-      const reason = activity(row, later.get(pid)) ??
+      const reason = activity(row, later.get(pid), argv.get(pid)) ??
         (descendants.has(pid) ? "active-descendant" : !row.stat ? "unmeasured" : undefined);
       if (reason) return { ...worker, state: "active", stateReason: reason };
     }
@@ -585,7 +606,7 @@ function fixtureMachine(): MachineCapacity | null {
   const raw = read.value as Record<string, unknown>;
   const num = (key: string): number | null => (typeof raw[key] === "number" ? (raw[key] as number) : null);
   const idle = raw["idleByAdapter"];
-  const idleByAdapter = idle && typeof idle === "object" ? Object.fromEntries(
+  const idleByAdapter = idle && typeof idle === "object" && !Array.isArray(idle) ? Object.fromEntries(
     Object.entries(idle).filter(([name, count]) =>
       WORKER_NAMES.includes(name) && Number.isSafeInteger(count) && count >= 0),
   ) : null;
