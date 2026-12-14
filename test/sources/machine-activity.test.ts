@@ -127,3 +127,40 @@ it.each([
     { pid: 57, match: "opencode", comm: "opencode", via: "comm", state: "active", stateReason: "cpu-delta" },
   ]);
 }, 3000);
+
+it("ignores an OpenCode service heartbeat but counts a tool working under the service", () => {
+  const comm = [
+    "60 1 32 S 0:00.00 Terminal",
+    "61 60 32 S 0:00.00 opencode",
+    "62 61 32 R 0:02.30 opencode",
+    "63 60 32 S 0:00.00 opencode",
+    "64 63 32 R 0:02.30 opencode",
+    "65 64 32 R 0:00.00 git",
+  ].join("\n");
+  const argv = "62 /bin/opencode serve --service\n64 opencode serve --service";
+  expect(readFleet(comm, argv)).toMatchObject({
+    agents: 1, totalAgents: 2, procs: 5,
+    roots: [{ pid: 61, state: "idle" }, { pid: 63, state: "active", stateReason: "active-descendant" }],
+  });
+});
+
+it("keeps activity metadata on a machine fixture and drops private fields", async () => {
+  const { dir, cleanup } = tempDir();
+  try {
+    const fixture = join(dir, "snapshot.json");
+    writeFileSync(fixture, JSON.stringify({
+      agents: 0, totalAgents: 1, idleAgents: 1, excludedHelpers: 2,
+      idleByAdapter: { codex: 1, "private-value": 1 },
+      roots: [{ pid: 7, match: "codex", comm: "codex", via: "comm", state: "idle", stateReason: "quiet", argv: "private-value" }],
+    }));
+    vi.stubEnv("USAGE_AXI_MACHINE_JSON", fixture);
+    const machine = await measureMachine();
+    expect(machine.idleByAdapter).toEqual({ codex: 1 });
+    expect(machine.roots).toEqual([
+      { pid: 7, match: "codex", comm: "codex", via: "comm", state: "idle", stateReason: "quiet" },
+    ]);
+    expect(JSON.stringify(machine)).not.toContain("private-value");
+  } finally {
+    cleanup();
+  }
+});
