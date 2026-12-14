@@ -1,8 +1,11 @@
 # Machine ps snapshots
 
 Each snapshot is a pair of `ps` captures plus the invocation-root golden
-`readFleet` must reproduce, so tests prove `machine.agents` is the number of
-harness invocations on that process table.
+`readFleet` must reproduce. Legacy captures without activity data count all
+invocations as active with reason `unmeasured`. Live captures use
+`ps -ax -o pid=,ppid=,rss=,stat=,time=,comm=`. Replays never query live Orca
+or sample other processes for a CPU delta. Synthetic activity tests cover
+those signals without persisting user data.
 
 Files per snapshot `<name>`:
 
