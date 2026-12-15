@@ -17,14 +17,16 @@ import { AxiError } from "axi-sdk-js";
  * Detached long-command wrapper (usage-axi item 335).
  *
  * `usage-axi run-detached [--state-dir DIR] [--timeout-seconds N]
- * [--wake-command CMD] -- <command> [args...]` launches <command> in its own
- * session and process group so an OpenCode parent PGID `SIGTERM` cleanup
- * cannot kill it, while the CLI itself returns immediately. A supervisor in
- * that new session watches the child, enforces the timeout, honours an
- * explicit cancel sentinel, keeps an unbuffered log, and writes an atomic
- * terminal status JSON. This is the local stand-in for OpenCode's missing
- * `state: done` background wake (item:330, upstream anomalyco/opencode#62185);
- * usage-axi never modifies OpenCode itself.
+ * [--wake-command CMD] [--json] -- <command> [args...]` launches <command> in
+ * its own session and process group so an OpenCode parent PGID `SIGTERM`
+ * cleanup cannot kill it, while the CLI itself returns immediately. A
+ * supervisor in that new session watches the child, enforces the timeout,
+ * honours an explicit cancel sentinel (escalating to SIGKILL for children
+ * that trap SIGTERM), keeps an unbuffered log, and writes an atomic terminal
+ * status JSON. `--json` turns the launcher receipt into machine-readable
+ * output. This is the local stand-in for OpenCode's missing `state: done`
+ * background wake (item:330, upstream anomalyco/opencode#62185); usage-axi
+ * never modifies OpenCode itself.
  */
 
 /** Hidden supervisor re-entry point spawned by the launcher. */
@@ -50,6 +52,7 @@ export type DetachedOptions = {
   stateDir?: string;
   timeoutSeconds?: number;
   wakeCommand?: string;
+  json?: boolean;
   command: string[];
 };
 
@@ -63,20 +66,42 @@ function baseName(path: string): string {
 /**
  * Force unbuffered output for a direct Python invocation: keep the caller's
  * argv but insert `-u` right behind the interpreter when it is not already
- * present among the leading options. `PYTHONUNBUFFERED=1` is set separately
- * on the child environment; `-u` covers interpreters that ignore it.
+ * enabled among the leading options. `PYTHONUNBUFFERED=1` is set separately
+ * on the child environment; `-u` covers interpreters that ignore it. The scan
+ * stops at `--`, `-c`/`-c...`, `-m`/`-m...` or the first positional token
+ * (including `-` alone); `-W`/`-X` and `--check-hash-based-pycs` values are
+ * stepped over whether attached or separate, and bundled short flags
+ * (`-Bu`, `-um`) are walked character by character.
  */
 export function pythonUnbufferedArgs(command: string[]): string[] {
   if (command.length === 0) return command;
   if (!PYTHON_EXE_RE.test(baseName(command[0]).toLowerCase())) return command;
   for (let index = 1; index < command.length; index += 1) {
     const token = command[index];
-    if (token === "-u" || token === "-c") return command;
-    if (token === "-W" || token === "-X") {
+    if (token === "--" || token === "-") break;
+    if (token === "--check-hash-based-pycs") {
       index += 1;
       continue;
     }
+    if (token.startsWith("--check-hash-based-pycs=") || token.startsWith("--")) continue;
     if (!token.startsWith("-")) break;
+    let stop = false;
+    for (let char = 1; char < token.length; char += 1) {
+      const flag = token[char];
+      if (flag === "u") return command;
+      if (flag === "c" || flag === "m") {
+        stop = true;
+        break;
+      }
+      if (flag === "W" || flag === "X") {
+        // Attached value consumes the rest of the token; a standalone
+        // `-W`/`-X` (or one ending the cluster, like `-uW`) takes the next.
+        if (token.slice(char + 1).length === 0) index += 1;
+        break;
+      }
+      // Other short flags (-B, -E, -O, -s, -I, ...) are boolean.
+    }
+    if (stop) break;
   }
   return [command[0], "-u", ...command.slice(1)];
 }
@@ -120,6 +145,7 @@ export function parseDetachedArgs(args: string[]): DetachedOptions {
   let stateDir: string | undefined;
   let timeoutSeconds: number | undefined;
   let wakeCommand: string | undefined;
+  let json = false;
   let command: string[] | undefined;
 
   for (let index = 0; index < args.length; index += 1) {
@@ -130,6 +156,10 @@ export function parseDetachedArgs(args: string[]): DetachedOptions {
     }
     if (arg === "--") {
       command = [];
+      continue;
+    }
+    if (arg === "--json") {
+      json = true;
       continue;
     }
     if (arg === "--state-dir" || arg === "--timeout-seconds" || arg === "--wake-command") {
@@ -166,6 +196,7 @@ export function parseDetachedArgs(args: string[]): DetachedOptions {
     ...(stateDir !== undefined ? { stateDir } : {}),
     ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
     ...(wakeCommand !== undefined ? { wakeCommand } : {}),
+    ...(json ? { json } : {}),
     command,
   };
 }
@@ -192,6 +223,14 @@ function defaultStateDir(): string {
 export function launchDetachedRun(options: DetachedOptions): string {
   const stateDir = options.stateDir ?? defaultStateDir();
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  // Fail fast on a held slot: a second launcher must never clobber the live
+  // run's status.json, log or lock. The supervisor keeps its own atomic `wx`
+  // guard for the narrow race between two launchers passing this check.
+  if (existsSync(join(stateDir, "lock"))) {
+    throw new AxiError("another run already holds this state dir", "VALIDATION_ERROR", [
+      "Wait for the active run to finish or pass a distinct --state-dir",
+    ]);
+  }
   const entry = process.argv[1];
   if (!entry) {
     throw new AxiError("cannot resolve the usage-axi entry point", "VALIDATION_ERROR", [
@@ -254,7 +293,10 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
   try {
     closeSync(openSync(lockPath, "wx"));
   } catch {
-    const failed: DetachedStatus = {
+    // Collision: leave the live run's status.json, lock and run.log completely
+    // untouched, keep its slot, and fire no wake. Report only; the command
+    // wrapper exits 1 on a failed status.
+    return {
       pid: null,
       pgid: null,
       supervisorPid: process.pid,
@@ -267,21 +309,19 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
       logPath,
       error: "another run already holds this state dir",
     };
-    writeStatusAtomic(statusPath, failed);
-    return failed;
   }
 
   const startedAt = new Date().toISOString();
   let settled = false;
   let timedOut = false;
   let cancelled = false;
+  let terminating = false;
   let childExited = false;
   let childPid: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let poll: ReturnType<typeof setInterval> | undefined;
   let logFd: number | undefined;
-  let child: ReturnType<typeof spawn> | undefined;
   let resolveDone!: (status: DetachedStatus) => void;
   const done = new Promise<DetachedStatus>((resolve) => {
     resolveDone = resolve;
@@ -296,12 +336,49 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     }
   };
 
+  /**
+   * Idempotent child-group termination for every forced path (timeout, cancel
+   * sentinel, supervisor signal): SIGTERM once, stop the cancel poll and the
+   * timeout clock, then escalate to SIGKILL after 2s so a child trapping or
+   * ignoring SIGTERM can neither hang the run nor leak the lock.
+   */
+  const terminateChildGroup = (): void => {
+    if (terminating) return;
+    terminating = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (poll !== undefined) {
+      clearInterval(poll);
+      poll = undefined;
+    }
+    killGroup("SIGTERM");
+    escalation = setTimeout(() => {
+      if (!childExited && childPid !== null && pidAlive(childPid)) killGroup("SIGKILL");
+    }, 2000);
+    escalation.unref();
+  };
+
+  const onSignal = (): void => {
+    cancelled = true;
+    terminateChildGroup();
+  };
+
+  const onUncaught = (error: Error): void => {
+    finish("failed", null, null, error.message);
+    process.exit(1);
+  };
+
   const finish = (status: DetachedStatusName, exitCode: number | null, signal: string | null, error?: string): void => {
     if (settled) return;
     settled = true;
     if (timer !== undefined) clearTimeout(timer);
     if (escalation !== undefined) clearTimeout(escalation);
     if (poll !== undefined) clearInterval(poll);
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
+    process.off("uncaughtException", onUncaught);
     const terminal: DetachedStatus = {
       pid: childPid,
       pgid: childPid,
@@ -333,23 +410,17 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     resolveDone(terminal);
   };
 
-  const onSignal = (): void => {
-    cancelled = true;
-    killGroup("SIGTERM");
-  };
   process.on("SIGTERM", onSignal);
   process.on("SIGINT", onSignal);
-  process.on("uncaughtException", (error: Error) => {
-    finish("failed", null, null, error.message);
-    process.exit(1);
-  });
+  process.on("uncaughtException", onUncaught);
 
   const command = pythonUnbufferedArgs(options.command);
   try {
-    logFd = openSync(logPath, "w");
-    child = spawn(command[0], command.slice(1), {
+    const logFdValue = openSync(logPath, "w");
+    logFd = logFdValue;
+    const child = spawn(command[0], command.slice(1), {
       detached: true,
-      stdio: ["ignore", logFd, logFd],
+      stdio: ["ignore", logFdValue, logFdValue],
       env: { ...process.env, PYTHONUNBUFFERED: "1" },
     });
     childPid = child.pid ?? null;
@@ -361,21 +432,22 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     child.on("error", (error: Error) => {
       finish("failed", null, null, error.message);
     });
+    // The child holds its own duplicate of the descriptor; drop the
+    // supervisor's copy immediately so nothing leaks onto this fd later. If
+    // spawn itself threw, finish() closes logFd as the safety net.
+    closeSync(logFdValue);
+    logFd = undefined;
 
     if (options.timeoutSeconds !== undefined) {
       timer = setTimeout(() => {
         timedOut = true;
-        killGroup("SIGTERM");
-        escalation = setTimeout(() => {
-          if (!childExited && childPid !== null && pidAlive(childPid)) killGroup("SIGKILL");
-        }, 2000);
-        escalation.unref();
+        terminateChildGroup();
       }, options.timeoutSeconds * 1000);
     }
     poll = setInterval(() => {
       if (existsSync(cancelPath)) {
         cancelled = true;
-        killGroup("SIGTERM");
+        terminateChildGroup();
       }
     }, 250);
 

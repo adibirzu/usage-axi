@@ -47,10 +47,13 @@ const TEST_RUNNER_RE =
  * keyed only on explicit `python*` names misses real runs. Match any token
  * whose basename is `python`, optionally versioned (`python3.11`), then scan
  * the interpreter options until the module switch: only `-m unittest` counts.
- * Options that consume the next token (`-W default`, `-X utf8`, `-c <code>`)
- * are stepped over so `python -u -X dev -m unittest` matches while
- * `python3.11 -c "print('unittest')"` and `python3.11 my_unittest_helper.py`
- * never do.
+ * The scanner understands attached and bundled short options (`-um unittest`,
+ * `-Bum unittest`, `-munittest`), value-taking `-W`/`-X` whether attached
+ * (`-Wdefault`) or separate (`-W default`), `--check-hash-based-pycs[=…]`,
+ * and stops at `--`, `-c` (code follows), `-` alone or the first positional
+ * token — so `python3.11 -c "print('unittest')"`,
+ * `python3.11 -- -m unittest`, `python3.11 -c"x -m unittest"` and
+ * `python3.11 -munittest_helper` never match.
  */
 const PYTHON_EXE_RE = /^python(?:\d+(?:\.\d+)*)?$/i;
 
@@ -60,14 +63,28 @@ function isPythonUnittestInvocation(args: string): boolean {
   if (!PYTHON_EXE_RE.test(baseName(tokens[0]).toLowerCase())) return false;
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (token === "-m") return tokens[index + 1] === "unittest";
-    if (token === "-c") return false;
-    if (token === "-W" || token === "-X") {
+    if (token === "--") return false;
+    if (token === "--check-hash-based-pycs") {
       index += 1;
       continue;
     }
-    if (token.startsWith("-")) continue;
-    return false;
+    if (token.startsWith("--check-hash-based-pycs=") || token.startsWith("--")) continue;
+    if (token === "-" || !token.startsWith("-")) return false;
+    for (let char = 1; char < token.length; char += 1) {
+      const flag = token[char];
+      if (flag === "c") return false;
+      if (flag === "W" || flag === "X") {
+        // An attached value (-Wdefault, -uWdefault) consumes the rest of the
+        // token; a standalone one (-W, -X, -uW) takes the next token.
+        if (token.slice(char + 1).length === 0) index += 1;
+        break;
+      }
+      if (flag === "m") {
+        const rest = token.slice(char + 1);
+        return rest.length > 0 ? rest === "unittest" : tokens[index + 1] === "unittest";
+      }
+      // Other short flags (-u, -O, -B, -E, -s, -I, -b, -d, -i, -v) are boolean.
+    }
   }
   return false;
 }

@@ -86,18 +86,25 @@ Exit codes: `0` success, `1` no provider returned data, `2` usage error.
 
 ### Detached long-command wrapper
 
-`usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] -- <command> [args...]`
+`usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] [--json] -- <command> [args...]`
 launches a long command in its own session and process group and returns immediately, so
-an OpenCode parent process-group `SIGTERM` cleanup cannot kill it. A supervisor in the new
+an OpenCode parent process-group `SIGTERM` cleanup cannot kill it. Flags are only recognized
+before `--` and before the first positional command token; everything after belongs to the
+wrapped target verbatim (target `--help`, `-v` and subcommand names are never intercepted).
+A supervisor in the new
 session forces unbuffered output (`PYTHONUNBUFFERED=1`, plus `-u` for direct Python
 invocations), keeps a flush-safe `run.log`, enforces `--timeout-seconds`, and writes an
 atomic `status.json` (`running`, `exited`, `timed_out`, `cancelled`, `failed` with pid,
 pgid, exit code, signal, timings, command and log path). Cancel by creating a `cancel`
-file inside the state dir; the child process group is terminated and the lock released on
-every exit path. `--wake-command CMD` runs at most once on terminal state through an
+file inside the state dir; the child process group is terminated (escalating to SIGKILL
+after 2s for children that trap SIGTERM) and the lock is released on every exit path. A
+second run against a held state dir fails fast instead of clobbering the live run.
+`--wake-command CMD` runs at most once on terminal state through an
 atomic sentinel — the local stand-in for OpenCode's missing `state: done` background wake
 (Firstmate item:330, upstream `anomalyco/opencode#62185`); usage-axi never modifies
-OpenCode itself. The state dir may contain the command argv, so it defaults to
+OpenCode itself. `--json` emits a machine-readable launcher receipt (`stateDir`,
+`statusPath`, `logPath`, `cancelPath`, `command`). The state dir may contain the command
+argv, so it defaults to
 `~/.local/state/usage-axi/detached/` with mode `0700`.
 
 ### Environment

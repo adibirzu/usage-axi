@@ -70,25 +70,53 @@ examples:
   usage-axi doctor --json
 `;
 
-export const RUN_DETACHED_HELP = `usage: usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] -- <command> [args...]
+export const RUN_DETACHED_HELP = `usage: usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] [--json] -- <command> [args...]
 description:
   Launch a long command detached in its own session and process group, then return
   immediately, so an OpenCode parent process-group SIGTERM cleanup cannot kill it.
   A supervisor in the new session forces unbuffered output (PYTHONUNBUFFERED=1 and -u
   for direct Python invocations), keeps a flush-safe log, enforces --timeout-seconds,
   and writes atomic terminal status JSON in the state dir. Status states: running,
-  exited, timed_out, cancelled, failed. The lock file is released on every exit path.
+  exited, timed_out, cancelled, failed. The lock file is released on every exit path,
+  and a second run against a held state dir fails fast instead of clobbering it.
   Cancel: create the file \`cancel\` inside the state dir to terminate the child process
-  group and record cancelled. Wake: --wake-command CMD runs at most once on terminal
-  state through an atomic sentinel; pair it with your coordinator's wake hook. This is
-  the local stand-in for OpenCode's missing background wake (item:330, upstream
-  anomalyco/opencode#62185); OpenCode itself is never modified.
-flags[3]:
-  --state-dir, --timeout-seconds, --wake-command
+  group (escalating to SIGKILL after 2s) and record cancelled. Wake: --wake-command CMD
+  runs at most once on terminal state through an atomic sentinel; pair it with your
+  coordinator's wake hook. This is the local stand-in for OpenCode's missing background
+  wake (item:330, upstream anomalyco/opencode#62185); OpenCode itself is never modified.
+  Flags are only recognized before \`--\` and before the first positional command token;
+  everything after belongs to the wrapped target verbatim (--help, -v and subcommand
+  names are never intercepted).
+flags[4]:
+  --state-dir, --timeout-seconds, --wake-command, --json
 examples:
   usage-axi run-detached --timeout-seconds 3600 -- python3 -m unittest discover -s tests
   usage-axi run-detached --state-dir /tmp/run1 --wake-command 'notify-done' -- ./long-build.sh
+  usage-axi run-detached --json -- ./long-build.sh   # machine-readable launcher receipt
 `;
+
+/**
+ * True only when `--help`/`-h` appears as a run-detached option strictly
+ * before `--` and before the first positional target token, stepping over the
+ * values of `--state-dir`, `--timeout-seconds` and `--wake-command`
+ * (`--json` is boolean). Help flags after `--` or after the positional command
+ * belong to the wrapped target and must never trigger usage-axi help.
+ */
+export function isRunDetachedHelpRequest(args: string[]): boolean {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--") return false;
+    if (arg === "--state-dir" || arg === "--timeout-seconds" || arg === "--wake-command") {
+      index += 1;
+      continue;
+    }
+    if (arg === "--json") continue;
+    if (arg === "--help" || arg === "-h") return true;
+    if (arg.startsWith("-")) continue;
+    return false;
+  }
+  return false;
+}
 
 type MainOptions = {
   argv?: string[];
@@ -119,7 +147,17 @@ export async function main(options: MainOptions = {}): Promise<void> {
     // home view is never reached, but the SDK contract requires the handler.
     home: (args, context) => quotaCommand(args, context),
     resolveContext: () => ({ binPath }),
-    getCommandHelp: (command) => COMMAND_HELP[command],
+    getCommandHelp: (command) => {
+      // The SDK intercepts any `--help` inside the command args. For
+      // run-detached that token may belong to the wrapped target (after `--`
+      // or after the positional command); only a genuine run-detached help
+      // request may show the command help — anything else falls through to
+      // the handler, which launches the target verbatim.
+      if (command === "run-detached") {
+        return isRunDetachedHelpRequest(argv.slice(1)) ? RUN_DETACHED_HELP : undefined;
+      }
+      return COMMAND_HELP[command];
+    },
   });
 }
 
@@ -140,6 +178,13 @@ const COMMAND_HELP: Record<string, string> = {
  */
 export function normalizeArgv(raw: string[]): string[] {
   if (raw.length === 0) return ["quota"];
+  // run-detached and the hidden supervisor own their whole argv: top-level
+  // flag scanning must never hijack target tokens (--help, -v, or command
+  // names like `doctor`) that belong after the command or after `--`.
+  if (raw[0] === SUPERVISOR_COMMAND) return raw;
+  if (raw[0] === "run-detached") {
+    return isRunDetachedHelpRequest(raw.slice(1)) ? ["run-detached", "--help"] : raw;
+  }
   if (findLegacyFlag(raw, (arg) => arg === "--help" || arg === "-h") >= 0) {
     return ["--help"];
   }

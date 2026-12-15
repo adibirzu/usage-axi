@@ -59,11 +59,21 @@ export async function doctorCommand(args: string[], context: Context | undefined
  * Launcher half of the detached long-command wrapper: parse the flags, hand
  * the run to a supervisor in its own session, and return immediately. The
  * state dir is the handle the caller (or its coordinator) uses to read the
- * atomic status JSON, tail the log, and cancel the run.
+ * atomic status JSON, tail the log, and cancel the run. With `--json` the
+ * launcher emits a machine-readable receipt instead of the plain-text paths.
  */
 export async function runDetachedLauncherCommand(args: string[], _context: Context | undefined): Promise<string> {
   const options = parseDetachedArgs(args);
   const stateDir = launchDetachedRun(options);
+  if (options.json) {
+    return `${JSON.stringify({
+      stateDir,
+      statusPath: join(stateDir, "status.json"),
+      logPath: join(stateDir, "run.log"),
+      cancelPath: join(stateDir, "cancel"),
+      command: options.command,
+    }, null, 2)}\n`;
+  }
   return [
     "detached run started",
     `state:  ${stateDir}`,
