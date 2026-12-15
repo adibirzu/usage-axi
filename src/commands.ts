@@ -1,6 +1,8 @@
 import { collectUsage } from "./sources/index.js";
 import { measureMachine } from "./sources/machine.js";
 import { parseFlags } from "./args.js";
+import { launchDetachedRun, parseDetachedArgs, runDetachedSupervisor } from "./detached.js";
+import { join } from "node:path";
 import {
   doctorJson,
   machineJson,
@@ -51,6 +53,31 @@ export async function doctorCommand(args: string[], context: Context | undefined
   }
   if (flags.json) return `${JSON.stringify(doctorJson(checks), null, 2)}\n`;
   return renderDoctorToon(checks, binPath);
+}
+
+/**
+ * Launcher half of the detached long-command wrapper: parse the flags, hand
+ * the run to a supervisor in its own session, and return immediately. The
+ * state dir is the handle the caller (or its coordinator) uses to read the
+ * atomic status JSON, tail the log, and cancel the run.
+ */
+export async function runDetachedLauncherCommand(args: string[], _context: Context | undefined): Promise<string> {
+  const options = parseDetachedArgs(args);
+  const stateDir = launchDetachedRun(options);
+  return [
+    "detached run started",
+    `state:  ${stateDir}`,
+    `status: ${join(stateDir, "status.json")}`,
+    `log:    ${join(stateDir, "run.log")}`,
+    "cancel: create the file `cancel` inside the state dir",
+    "",
+  ].join("\n");
+}
+
+/** Supervisor half: owns the run until a terminal status is written. */
+export async function runDetachedSupervisorCommand(args: string[]): Promise<never> {
+  const status = await runDetachedSupervisor(args);
+  process.exit(status.status === "exited" && status.exitCode === 0 ? 0 : 1);
 }
 
 /**

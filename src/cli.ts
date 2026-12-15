@@ -1,13 +1,21 @@
 import { runAxiCli } from "axi-sdk-js";
-import { doctorCommand, machineCommand, quotaCommand, sourcesCommand } from "./commands.js";
+import {
+  doctorCommand,
+  machineCommand,
+  quotaCommand,
+  runDetachedLauncherCommand,
+  runDetachedSupervisorCommand,
+  sourcesCommand,
+} from "./commands.js";
+import { SUPERVISOR_COMMAND } from "./detached.js";
 import { VERSION } from "./version.js";
 import { DESCRIPTION } from "./render.js";
 
 export { DESCRIPTION };
 
 export const TOP_HELP = `usage: usage-axi [command] [flags]
-commands[4]:
-  (none)=quota, machine, sources, doctor
+commands[5]:
+  (none)=quota, machine, sources, doctor, run-detached
 flags[5]:
   --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,mistral>, --json, --full, --force, --help, -v/--version
 examples:
@@ -18,6 +26,7 @@ examples:
   usage-axi machine
   usage-axi sources
   usage-axi doctor
+  usage-axi run-detached --timeout-seconds 3600 -- python3 -m unittest discover -s tests
 `;
 
 export const MACHINE_HELP = `usage: usage-axi machine [flags]
@@ -61,6 +70,26 @@ examples:
   usage-axi doctor --json
 `;
 
+export const RUN_DETACHED_HELP = `usage: usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] -- <command> [args...]
+description:
+  Launch a long command detached in its own session and process group, then return
+  immediately, so an OpenCode parent process-group SIGTERM cleanup cannot kill it.
+  A supervisor in the new session forces unbuffered output (PYTHONUNBUFFERED=1 and -u
+  for direct Python invocations), keeps a flush-safe log, enforces --timeout-seconds,
+  and writes atomic terminal status JSON in the state dir. Status states: running,
+  exited, timed_out, cancelled, failed. The lock file is released on every exit path.
+  Cancel: create the file \`cancel\` inside the state dir to terminate the child process
+  group and record cancelled. Wake: --wake-command CMD runs at most once on terminal
+  state through an atomic sentinel; pair it with your coordinator's wake hook. This is
+  the local stand-in for OpenCode's missing background wake (item:330, upstream
+  anomalyco/opencode#62185); OpenCode itself is never modified.
+flags[3]:
+  --state-dir, --timeout-seconds, --wake-command
+examples:
+  usage-axi run-detached --timeout-seconds 3600 -- python3 -m unittest discover -s tests
+  usage-axi run-detached --state-dir /tmp/run1 --wake-command 'notify-done' -- ./long-build.sh
+`;
+
 type MainOptions = {
   argv?: string[];
   stdout?: { write: (chunk: string) => unknown };
@@ -82,6 +111,9 @@ export async function main(options: MainOptions = {}): Promise<void> {
       machine: (args, context) => machineCommand(args, context),
       sources: (args, context) => sourcesCommand(args, context),
       doctor: (args, context) => doctorCommand(args, context),
+      "run-detached": (args, context) => runDetachedLauncherCommand(args, context),
+      // Hidden supervisor re-entry for the detached wrapper; never advertised.
+      [SUPERVISOR_COMMAND]: (args) => runDetachedSupervisorCommand(args),
     },
     // `quota` is the implicit default command; normalizeArgv guarantees the bare
     // home view is never reached, but the SDK contract requires the handler.
@@ -96,6 +128,7 @@ const COMMAND_HELP: Record<string, string> = {
   machine: MACHINE_HELP,
   sources: SOURCES_HELP,
   doctor: DOCTOR_HELP,
+  "run-detached": RUN_DETACHED_HELP,
 };
 
 /**
@@ -118,7 +151,7 @@ export function normalizeArgv(raw: string[]): string[] {
   }
   const first = raw[0];
   if (raw.length === 1 && isTopLevelFlag(first)) return raw;
-  if (first === "quota" || first === "machine" || first === "sources" || first === "doctor" || first === "update") {
+  if (first === "quota" || first === "machine" || first === "sources" || first === "doctor" || first === "run-detached" || first === "update") {
     return raw;
   }
   if (first.startsWith("-")) return ["quota", ...raw];
@@ -152,7 +185,7 @@ function findCommand(raw: string[]): number {
       index++;
       continue;
     }
-    if (arg === "quota" || arg === "machine" || arg === "sources" || arg === "doctor" || arg === "update") {
+    if (arg === "quota" || arg === "machine" || arg === "sources" || arg === "doctor" || arg === "run-detached" || arg === "update") {
       return index;
     }
   }

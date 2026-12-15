@@ -78,10 +78,27 @@ usage-axi machine                           # agents, ceiling, load/core, memory
 usage-axi sources                           # which adapter served which provider
 usage-axi doctor                            # source availability and contract health
 usage-axi update [--check]                  # self-update
+usage-axi run-detached -- <command>         # detached long-command wrapper (see below)
 ```
 
 Flags: `--provider <list>`, `--json`, `--full`, `--force`, `--help`, `-v/--version`.
 Exit codes: `0` success, `1` no provider returned data, `2` usage error.
+
+### Detached long-command wrapper
+
+`usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] -- <command> [args...]`
+launches a long command in its own session and process group and returns immediately, so
+an OpenCode parent process-group `SIGTERM` cleanup cannot kill it. A supervisor in the new
+session forces unbuffered output (`PYTHONUNBUFFERED=1`, plus `-u` for direct Python
+invocations), keeps a flush-safe `run.log`, enforces `--timeout-seconds`, and writes an
+atomic `status.json` (`running`, `exited`, `timed_out`, `cancelled`, `failed` with pid,
+pgid, exit code, signal, timings, command and log path). Cancel by creating a `cancel`
+file inside the state dir; the child process group is terminated and the lock released on
+every exit path. `--wake-command CMD` runs at most once on terminal state through an
+atomic sentinel — the local stand-in for OpenCode's missing `state: done` background wake
+(Firstmate item:330, upstream `anomalyco/opencode#62185`); usage-axi never modifies
+OpenCode itself. The state dir may contain the command argv, so it defaults to
+`~/.local/state/usage-axi/detached/` with mode `0700`.
 
 ### Environment
 
