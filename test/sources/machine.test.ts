@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   countWorkerRoots,
   foldLlamaSlots,
+  isTestSuiteInvocation,
   measureMachine,
   parseMemoryPressureFreePct,
   processTreePids,
@@ -50,6 +51,87 @@ describe("machine adapter", () => {
     expect((await measureMachine()).suiteSlotFree).toBe(false);
     process.env["USAGE_AXI_SUITE_BUSY"] = "0";
     expect((await measureMachine()).suiteSlotFree).toBe(true);
+  });
+});
+
+describe("suite-slot test-runner detection", () => {
+  it("matches macOS Homebrew Python.app unittest runs with interpreter options", () => {
+    const busy = [
+      // Real Homebrew framework argv[0] with a value-taking option (-W default).
+      "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Python.app/Contents/MacOS/Python -W default -m unittest discover -s tests -q",
+      // Same binary with -u before -m unittest.
+      "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Python.app/Contents/MacOS/Python -u -m unittest test_machine -v",
+      // Relative framework path.
+      "Python.app/Contents/MacOS/Python -m unittest",
+    ];
+    for (const line of busy) {
+      expect(isTestSuiteInvocation(line), line).toBe(true);
+    }
+  });
+
+  it("matches explicit python interpreters with combined interpreter options", () => {
+    const busy = [
+      "python3.11 -m unittest discover -s tests -q",
+      "python3 -W default -m unittest",
+      "python -u -X dev -m unittest",
+      "python3.11 -X utf8 -m unittest -v",
+      "python3.11 -O -m unittest",
+      "python3.11 -B -E -s -I -m unittest test_x",
+    ];
+    for (const line of busy) {
+      expect(isTestSuiteInvocation(line), line).toBe(true);
+    }
+  });
+
+  it("never matches python invocations that are not unittest runs", () => {
+    const idle = [
+      "python3.11 script.py",
+      "python3.11 -c \"print('unittest')\"",
+      "python3.11 -m http.server",
+      "python3.11 my_unittest_helper.py",
+      "Python.app/Contents/MacOS/Python -m pip list",
+      "python3.11 -munittest_helper",
+      "rg \"python3.11 -m unittest\"",
+      "grep unittest foo.log",
+    ];
+    for (const line of idle) {
+      expect(isTestSuiteInvocation(line), line).toBe(false);
+    }
+  });
+
+  it("still matches the historical non-python runners", () => {
+    const busy = [
+      "node /x/node_modules/.bin/vitest run",
+      "pytest tests -q",
+      "npm run test",
+      "npx jest",
+      "cargo test",
+    ];
+    for (const line of busy) {
+      expect(isTestSuiteInvocation(line), line).toBe(true);
+    }
+  });
+
+  it("marks the suite slot busy while a Homebrew unittest run is live and free after it exits", async () => {
+    const { dir, cleanup } = tempDir();
+    const commPath = join(dir, "comm.ps");
+    const argvBusy = join(dir, "argv-busy.ps");
+    const argvFree = join(dir, "argv-free.ps");
+    writeFileSync(commPath, "  100     1    1024 /bin/sh\n");
+    writeFileSync(
+      argvBusy,
+      "  101 /opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Python.app/Contents/MacOS/Python -W default -m unittest discover -s tests -q\n",
+    );
+    writeFileSync(
+      argvFree,
+      "  101 /opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Python\n",
+    );
+    process.env["USAGE_AXI_MACHINE_PS_COMM"] = commPath;
+    process.env["USAGE_AXI_MACHINE_PS_ARGV"] = argvBusy;
+    expect((await measureMachine()).suiteSlotFree).toBe(false);
+    process.env["USAGE_AXI_MACHINE_PS_ARGV"] = argvFree;
+    expect((await measureMachine()).suiteSlotFree).toBe(true);
+    cleanup();
   });
 });
 
