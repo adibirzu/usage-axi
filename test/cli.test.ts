@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { main, normalizeArgv } from "../src/cli.js";
+import { SUPERVISOR_COMMAND } from "../src/detached.js";
+import { VERSION } from "../src/version.js";
 import {
   MACHINE_FIXTURE,
   clearUsageEnv,
@@ -9,13 +11,39 @@ import {
   tempDir,
   writeJson,
 } from "./support/harness.js";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 afterEach(() => {
   clearUsageEnv();
   process.exitCode = 0;
 });
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, "..");
+
+/**
+ * launchDetachedRun re-enters the CLI through `process.argv[1]` +
+ * `process.execArgv`. Under vitest those point at the test runner, so a
+ * launching test points them at the real CLI entry with the tsx loader —
+ * exactly what the shipped bin and the tsx dev runner provide in production.
+ */
+async function withCliReentry(body: () => Promise<void>): Promise<void> {
+  const savedArgv1 = process.argv[1];
+  const savedExecArgv = process.execArgv;
+  process.argv[1] = join(repoRoot, "bin", "usage-axi.ts");
+  process.execArgv = [
+    "--require", join(repoRoot, "node_modules", "tsx", "dist", "preflight.cjs"),
+    "--import", pathToFileURL(join(repoRoot, "node_modules", "tsx", "dist", "loader.mjs")).href,
+  ];
+  try {
+    await body();
+  } finally {
+    process.argv[1] = savedArgv1;
+    process.execArgv = savedExecArgv;
+  }
+}
 
 async function runCli(argv: string[]): Promise<string> {
   let output = "";
@@ -289,4 +317,145 @@ describe("mistral provider wiring", () => {
     expect(fresh.status).toBe("ok");
     expect(fresh.detail).toBe("1 of 1 providers fresh");
   });
+});
+
+describe("run-detached argv isolation", () => {
+  const helpMarker = "usage: usage-axi run-detached";
+  const topMarker = "usage: usage-axi [command] [flags]";
+
+  async function waitForTerminal(stateDir: string, timeoutMs = 15_000): Promise<void> {
+    const path = join(stateDir, "status.json");
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (existsSync(path)) {
+        try {
+          const parsed = JSON.parse(readFileSync(path, "utf8")) as { status?: string };
+          if (parsed.status !== undefined && parsed.status !== "running") return;
+        } catch {
+          // The file may be mid atomic-rename; retry on the next tick.
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error("the detached status never reached a terminal state");
+  }
+
+  it("passes target flags after run-detached through without hijacking", () => {
+    expect(normalizeArgv(["run-detached", "--", "make", "doctor", "-v", "--help"])).toEqual([
+      "run-detached", "--", "make", "doctor", "-v", "--help",
+    ]);
+    expect(normalizeArgv(["run-detached", "--", "mytool", "--help"])).toEqual([
+      "run-detached", "--", "mytool", "--help",
+    ]);
+    expect(normalizeArgv(["run-detached", "--", "python3", "-m", "unittest", "discover", "-s", "tests", "-v"])).toEqual([
+      "run-detached", "--", "python3", "-m", "unittest", "discover", "-s", "tests", "-v",
+    ]);
+  });
+
+  it("returns supervisor argv verbatim", () => {
+    expect(normalizeArgv([SUPERVISOR_COMMAND, "--state-dir", "/tmp/x", "--", "make", "doctor", "--help", "-v"])).toEqual([
+      SUPERVISOR_COMMAND, "--state-dir", "/tmp/x", "--", "make", "doctor", "--help", "-v",
+    ]);
+  });
+
+  it("routes a genuine run-detached help request to the command help", () => {
+    expect(normalizeArgv(["run-detached", "--help"])).toEqual(["run-detached", "--help"]);
+    expect(normalizeArgv(["run-detached", "-h"])).toEqual(["run-detached", "--help"]);
+    expect(normalizeArgv(["run-detached", "--json", "--state-dir", "/tmp/x", "-h"])).toEqual([
+      "run-detached", "--help",
+    ]);
+  });
+
+  it("keeps the historical top-level flag and hoisting behavior", () => {
+    expect(normalizeArgv(["--help"])).toEqual(["--help"]);
+    expect(normalizeArgv(["-v"])).toEqual(["-v"]);
+    expect(normalizeArgv(["--json", "doctor"])).toEqual(["doctor", "--json"]);
+    expect(normalizeArgv(["machine", "--help"])).toEqual(["--help"]);
+  });
+
+  it("prints RUN_DETACHED_HELP for run-detached --help and -h", async () => {
+    const output = await runCli(["run-detached", "--help"]);
+    expect(output).toContain(helpMarker);
+    expect(output).not.toContain(topMarker);
+    const short = await runCli(["run-detached", "-h"]);
+    expect(short).toContain(helpMarker);
+  });
+
+  it("launches the target instead of printing the version when it carries -v", async () => {
+    await withCliReentry(async () => {
+      const { dir, cleanup } = tempDir("usage-axi-cli-rd-");
+      const stateDir = join(dir, "state");
+      try {
+        const output = await runCli([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "10", "--",
+          "python3", "-m", "unittest", "discover", "-s", "tests", "-v",
+        ]);
+        expect(output).toContain("detached run started");
+        expect(output).not.toContain(VERSION);
+        await waitForTerminal(stateDir);
+      } finally {
+        cleanup();
+      }
+    });
+  }, 30_000);
+
+  it("does not intercept --help that belongs to the wrapped target", async () => {
+    await withCliReentry(async () => {
+      const { dir, cleanup } = tempDir("usage-axi-cli-rd-");
+      const stateDir = join(dir, "state");
+      try {
+        const output = await runCli(["run-detached", "--state-dir", stateDir, "--", "mytool", "--help"]);
+        expect(output).toContain("detached run started");
+        expect(output).not.toContain(helpMarker);
+        expect(output).not.toContain(topMarker);
+        await waitForTerminal(stateDir);
+      } finally {
+        cleanup();
+      }
+    });
+  }, 30_000);
+
+  it("does not hoist target subcommands like doctor", async () => {
+    await withCliReentry(async () => {
+      const { dir, cleanup } = tempDir("usage-axi-cli-rd-");
+      const stateDir = join(dir, "state");
+      try {
+        const output = await runCli([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "10", "--", "make", "doctor",
+        ]);
+        expect(output).toContain("detached run started");
+        await waitForTerminal(stateDir);
+      } finally {
+        cleanup();
+      }
+    });
+  }, 30_000);
+
+  it("emits launcher JSON with --json and leaves it to the target afterwards", async () => {
+    await withCliReentry(async () => {
+      const { dir, cleanup } = tempDir("usage-axi-cli-rd-");
+      const stateDir = join(dir, "state");
+      const otherDir = join(dir, "state2");
+      try {
+        const json = await runCli([
+          "run-detached", "--json", "--state-dir", stateDir, "--timeout-seconds", "10", "--",
+          "/bin/sh", "-c", "echo ok --json",
+        ]);
+        const payload = JSON.parse(json);
+        expect(payload.stateDir).toBe(stateDir);
+        expect(payload.statusPath).toBe(join(stateDir, "status.json"));
+        expect(payload.logPath).toBe(join(stateDir, "run.log"));
+        expect(payload.cancelPath).toBe(join(stateDir, "cancel"));
+        expect(payload.command).toEqual(["/bin/sh", "-c", "echo ok --json"]);
+        await waitForTerminal(stateDir);
+
+        const plain = await runCli(["run-detached", "--state-dir", otherDir, "--", "mytool", "--json"]);
+        expect(plain).toContain("detached run started");
+        expect(plain).not.toContain("\"stateDir\"");
+        await waitForTerminal(otherDir);
+      } finally {
+        cleanup();
+      }
+    });
+  }, 30_000);
 });

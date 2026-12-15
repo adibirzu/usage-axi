@@ -99,6 +99,35 @@ describe("suite-slot test-runner detection", () => {
     }
   });
 
+  it("matches attached, bundled and long-option python unittest forms", () => {
+    const busy = [
+      "python3.11 -munittest",
+      "python3.11 -um unittest",
+      "python3.11 -umunittest",
+      "python3.11 -Bum unittest",
+      "python3.11 -Wdefault -m unittest",
+      "python3.11 --check-hash-based-pycs never -m unittest",
+      "python3.11 --check-hash-based-pycs=never -m unittest",
+    ];
+    for (const line of busy) {
+      expect(isTestSuiteInvocation(line), line).toBe(true);
+    }
+  });
+
+  it("rejects python option edge cases that are not unittest runs", () => {
+    const idle = [
+      "python3.11 -- -m unittest",
+      "python3.11 -c\"x -m unittest\"",
+      "python3.11 -uc\"import unittest\" -m unittest",
+      "python3.11 -Bc -m unittest",
+      "python3.11 -",
+      "python3.11 -Wdefault",
+    ];
+    for (const line of idle) {
+      expect(isTestSuiteInvocation(line), line).toBe(false);
+    }
+  });
+
   it("still matches the historical non-python runners", () => {
     const busy = [
       "node /x/node_modules/.bin/vitest run",

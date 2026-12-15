@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { fireWakeOnce, pythonUnbufferedArgs } from "../src/detached.js";
+import { fireWakeOnce, pythonUnbufferedArgs, runDetachedSupervisor } from "../src/detached.js";
 import { tempDir } from "./support/harness.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -105,6 +105,38 @@ describe("detached long-command wrapper (unit)", () => {
     ]);
     expect(pythonUnbufferedArgs(["node", "script.js"])).toEqual(["node", "script.js"]);
     expect(pythonUnbufferedArgs(["/bin/sh", "-c", "echo hi"])).toEqual(["/bin/sh", "-c", "echo hi"]);
+  });
+
+  it("handles -c, --, attached and bundled python options when forcing -u", () => {
+    expect(pythonUnbufferedArgs(["python3", "-c", "print('hi')"])).toEqual([
+      "python3", "-u", "-c", "print('hi')",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "--", "-u"])).toEqual(["python3", "-u", "--", "-u"]);
+    expect(pythonUnbufferedArgs(["python3", "-Wdefault", "-m", "unittest"])).toEqual([
+      "python3", "-u", "-Wdefault", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "-Bu", "-m", "unittest"])).toEqual([
+      "python3", "-Bu", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "-u", "-m", "unittest"])).toEqual([
+      "python3", "-u", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "-um", "unittest"])).toEqual([
+      "python3", "-um", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "-W", "default", "-m", "unittest"])).toEqual([
+      "python3", "-u", "-W", "default", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "-Bc", "-m", "unittest"])).toEqual([
+      "python3", "-u", "-Bc", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "-"])).toEqual(["python3", "-u", "-"]);
+    expect(pythonUnbufferedArgs(["python3", "-X", "utf8", "-m", "unittest"])).toEqual([
+      "python3", "-u", "-X", "utf8", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python3", "--check-hash-based-pycs", "never", "-m", "unittest"])).toEqual([
+      "python3", "-u", "--check-hash-based-pycs", "never", "-m", "unittest",
+    ]);
   });
 
   it("fireWakeOnce runs the wake command at most once per state dir", async () => {
@@ -367,6 +399,122 @@ describe("detached long-command wrapper (subprocess)", () => {
           delete process.env["USAGE_AXI_MACHINE_PS_COMM"];
           delete process.env["USAGE_AXI_MACHINE_PS_ARGV"];
         }
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "runs the target with its own --help, -v and doctor argv intact",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        // The standalone --help token after the target must reach the target,
+        // not hijack the launcher into printing usage.
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "20", "--",
+          "/bin/sh", "-c", "echo doctor --help -v", "--help",
+        ]);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        expect(readFileSync(join(stateDir, "run.log"), "utf8")).toContain("doctor --help -v");
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "emits launcher JSON with --json and passes the flag to the target",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        const launched = await runLauncher([
+          "run-detached", "--json", "--state-dir", stateDir, "--timeout-seconds", "20", "--",
+          "/bin/sh", "-c", "echo ok --json",
+        ]);
+        expect(launched.code).toBe(0);
+        const payload = JSON.parse(launched.stdout);
+        expect(payload.stateDir).toBe(stateDir);
+        expect(payload.statusPath).toBe(join(stateDir, "status.json"));
+        expect(payload.logPath).toBe(join(stateDir, "run.log"));
+        expect(payload.cancelPath).toBe(join(stateDir, "cancel"));
+        expect(payload.command).toEqual(["/bin/sh", "-c", "echo ok --json"]);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("exited");
+        expect(readFileSync(join(stateDir, "run.log"), "utf8")).toContain("ok --json");
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "fails fast on a held state dir and never clobbers the live run",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "30", "--", "sleep", "5",
+        ]);
+        const live = await waitForStatus(stateDir, false);
+        expect(live.status).toBe("running");
+
+        // A second launcher must fail validation without spawning anything.
+        const second = await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--", "sleep", "1",
+        ]);
+        expect(second.code).not.toBe(0);
+        expect(second.stdout + second.stderr).toContain("another run already holds this state dir");
+
+        // A direct supervisor collision must not touch the live run's files.
+        const collision = await runDetachedSupervisor(["--state-dir", stateDir, "--", "sleep", "1"]);
+        expect(collision.status).toBe("failed");
+        expect(collision.error).toBe("another run already holds this state dir");
+        const after = readStatus(stateDir);
+        expect(after).toEqual(live);
+        expect(after?.status).toBe("running");
+        expect(existsSync(join(stateDir, "lock"))).toBe(true);
+        expect(existsSync(join(stateDir, "wake.sentinel"))).toBe(false);
+
+        // The live run still completes normally.
+        const finished = await waitForStatus(stateDir, true);
+        expect(finished.status).toBe("exited");
+        expect(finished.exitCode).toBe(0);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "escalates to SIGKILL when the child traps SIGTERM during cancel",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "60", "--",
+          "/bin/sh", "-c", "trap \"\" TERM; echo trapped; while :; do sleep 0.1; done",
+        ]);
+        await waitForStatus(stateDir, false);
+        writeFileSync(join(stateDir, "cancel"), "");
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("cancelled");
+        expect(status.signal).toBe("SIGKILL");
+        expect(status.pid).toBeTypeOf("number");
+        await waitForPidGone(status.pid as number);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
       } finally {
         cleanup();
       }
