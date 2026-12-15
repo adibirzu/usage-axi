@@ -1,0 +1,376 @@
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { fireWakeOnce, pythonUnbufferedArgs } from "../src/detached.js";
+import { tempDir } from "./support/harness.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, "..");
+const tsxBin = join(repoRoot, "node_modules", ".bin", "tsx");
+const cliEntry = join(repoRoot, "bin", "usage-axi.ts");
+const TEST_TIMEOUT = 30_000;
+
+type DetachedStatus = {
+  pid: number | null;
+  pgid: number | null;
+  supervisorPid: number | null;
+  status: "running" | "exited" | "timed_out" | "cancelled" | "failed";
+  exitCode: number | null;
+  signal: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  command: string[];
+  logPath: string;
+};
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function statusPathOf(stateDir: string): string {
+  return join(stateDir, "status.json");
+}
+
+function readStatus(stateDir: string): DetachedStatus | null {
+  const path = statusPathOf(stateDir);
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8")) as DetachedStatus;
+}
+
+async function waitForStatus(
+  stateDir: string,
+  terminal: boolean,
+  timeoutMs = 20_000,
+): Promise<DetachedStatus> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const status = readStatus(stateDir);
+    if (status && (status.status === "running") !== terminal) return status;
+    await sleep(100);
+  }
+  throw new Error(`status did not reach ${terminal ? "terminal" : "running"} within ${timeoutMs}ms`);
+}
+
+function runLauncher(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(tsxBin, [cliEntry, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidGone(pid: number, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!pidAlive(pid)) return;
+    await sleep(100);
+  }
+  throw new Error(`pid ${pid} still alive after ${timeoutMs}ms`);
+}
+
+function psArgvSnapshot(): string {
+  const result = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8" });
+  return result.stdout ?? "";
+}
+
+describe("detached long-command wrapper (unit)", () => {
+  it("inserts -u for python invocations only", () => {
+    expect(pythonUnbufferedArgs(["python3.11", "-W", "default", "-m", "unittest"])).toEqual([
+      "python3.11", "-u", "-W", "default", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["python", "-u", "-m", "unittest"])).toEqual([
+      "python", "-u", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs([
+      "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Python.app/Contents/MacOS/Python",
+      "-m", "unittest",
+    ])).toEqual([
+      "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Python.app/Contents/MacOS/Python",
+      "-u", "-m", "unittest",
+    ]);
+    expect(pythonUnbufferedArgs(["node", "script.js"])).toEqual(["node", "script.js"]);
+    expect(pythonUnbufferedArgs(["/bin/sh", "-c", "echo hi"])).toEqual(["/bin/sh", "-c", "echo hi"]);
+  });
+
+  it("fireWakeOnce runs the wake command at most once per state dir", async () => {
+    const { dir, cleanup } = tempDir("usage-axi-wake-");
+    const marker = join(dir, "wake-count");
+    try {
+      expect(fireWakeOnce(dir, `echo fired >> ${marker}`)).toBe(true);
+      expect(fireWakeOnce(dir, `echo fired >> ${marker}`)).toBe(false);
+      const deadline = Date.now() + 10_000;
+      let lines: string[] = [];
+      while (Date.now() < deadline) {
+        if (existsSync(marker)) lines = readFileSync(marker, "utf8").trim().split("\n").filter(Boolean);
+        if (lines.length === 1) break;
+        await sleep(100);
+      }
+      expect(lines).toEqual(["fired"]);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("detached long-command wrapper (subprocess)", () => {
+  const loop = "for i in 1 2 3 4 5 6 7 8; do echo line-$i; sleep 0.5; done";
+
+  it(
+    "survives the parent process-group SIGTERM, preserves the full log, and releases the slot",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        // OpenCode simulation: a shell group that launches the wrapper, waits, then
+        // SIGTERM-s its whole process group while the target is still running.
+        const script = join(dir, "parent.sh");
+        writeFileSync(
+          script,
+          `#!/bin/sh\n${JSON.stringify(process.execPath)} ${JSON.stringify(tsxBin)} ${JSON.stringify(cliEntry)} run-detached --state-dir ${JSON.stringify(stateDir)} -- /bin/sh -c '${loop}'\nsleep 1.2\nkill -TERM -$$\n`,
+          { mode: 0o755 },
+        );
+        const parent = spawn(script, [], { detached: true, stdio: "ignore" });
+        parent.unref();
+
+        const running = await waitForStatus(stateDir, false);
+        expect(running.status).toBe("running");
+        expect(running.pid).toBeTypeOf("number");
+        expect(running.pgid).toBeTypeOf("number");
+        expect(running.supervisorPid).toBeTypeOf("number");
+        // The parent group is gone by now (script killed itself at t≈1.2s); the
+        // supervisor must still be alive because it sits in its own session.
+        expect(pidAlive(running.supervisorPid as number)).toBe(true);
+
+        const finished = await waitForStatus(stateDir, true);
+        expect(finished.status).toBe("exited");
+        expect(finished.exitCode).toBe(0);
+        expect(finished.signal).toBeNull();
+        expect(finished.finishedAt !== null).toBe(true);
+        expect(Date.parse(finished.finishedAt as string)).toBeGreaterThanOrEqual(
+          Date.parse(finished.startedAt),
+        );
+        expect(finished.logPath).toBe(join(stateDir, "run.log"));
+        expect(finished.command).toEqual(["/bin/sh", "-c", loop]);
+
+        const log = readFileSync(join(stateDir, "run.log"), "utf8");
+        for (let index = 1; index <= 8; index += 1) {
+          expect(log, `log line ${index}`).toContain(`line-${index}`);
+        }
+        await waitForPidGone(running.pid as number);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        // Atomic writes leave no temp siblings behind.
+        expect(existsSync(`${statusPathOf(stateDir)}.tmp`)).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "records timed_out and kills the child group when --timeout-seconds expires",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        const launched = await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "1", "--", "sleep", "30",
+        ]);
+        expect(launched.code).toBe(0);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("timed_out");
+        expect(status.exitCode).toBeNull();
+        expect(["SIGTERM", "SIGKILL"]).toContain(status.signal);
+        expect(status.pid).toBeTypeOf("number");
+        await waitForPidGone(status.pid as number);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "records cancelled and reaps the child group when a cancel sentinel appears",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "60", "--", "sleep", "30",
+        ]);
+        await waitForStatus(stateDir, false);
+        writeFileSync(join(stateDir, "cancel"), "");
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("cancelled");
+        expect(status.exitCode).toBeNull();
+        expect(status.pid).toBeTypeOf("number");
+        await waitForPidGone(status.pid as number);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "records failed and releases the lock when the command cannot be spawned",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--", join(dir, "missing-binary-xyz"),
+        ]);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("failed");
+        expect(status.exitCode).toBeNull();
+        expect(status.signal).toBeNull();
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "fires an optional wake command exactly once on terminal state",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      const marker = join(dir, "wake-marker");
+      try {
+        await runLauncher([
+          "run-detached",
+          "--state-dir", stateDir,
+          "--wake-command", `echo fired >> ${JSON.stringify(marker)}`,
+          "--", "/bin/sh", "-c", "exit 0",
+        ]);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        const deadline = Date.now() + 10_000;
+        let content = "";
+        while (Date.now() < deadline) {
+          if (existsSync(marker)) content = readFileSync(marker, "utf8");
+          if (content.trim().length > 0) break;
+          await sleep(100);
+        }
+        expect(content.trim().split("\n")).toEqual(["fired"]);
+        expect(existsSync(join(stateDir, "wake.sentinel"))).toBe(true);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "holds the suite slot while a python unittest run is live and frees it after exit",
+    async () => {
+      const python = spawnSync("python3", ["--version"], { encoding: "utf8" });
+      const hasPython = python.status === 0;
+      const { dir, cleanup } = tempDir("usage-axi-detach-py-");
+      const stateDir = join(dir, "state");
+      try {
+        writeFileSync(
+          join(dir, "test_slow.py"),
+          "import time\nimport unittest\n\n\nclass Slow(unittest.TestCase):\n    def test_slow(self):\n        time.sleep(2.5)\n",
+        );
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--",
+          "python3", "-m", "unittest", "discover", "-s", dir, "-q",
+        ]);
+        if (!hasPython) {
+          // Without a local python3 the run fails fast; the slot contract still holds.
+          const status = await waitForStatus(stateDir, true);
+          expect(status.status).toBe("exited");
+          expect(existsSync(join(stateDir, "lock"))).toBe(false);
+          return;
+        }
+        // While live: the ps argv snapshot must show the wrapper's python unittest
+        // child (with the forced -u) and the suite slot must read busy. The
+        // supervisor's own argv contains the command text too, so match only the
+        // child line, which carries `-u -m unittest`.
+        const deadline = Date.now() + 15_000;
+        let sawUnittestLine = false;
+        let liveSnapshot = "";
+        while (Date.now() < deadline) {
+          liveSnapshot = psArgvSnapshot();
+          const match = liveSnapshot
+            .split("\n")
+            .find((line) => line.includes("-u -m unittest") && line.includes("python3"));
+          if (match) {
+            sawUnittestLine = true;
+            break;
+          }
+          await sleep(100);
+        }
+        expect(sawUnittestLine, "live python unittest process never appeared in ps").toBe(true);
+        const commPath = join(dir, "comm.ps");
+        const argvPath = join(dir, "argv.ps");
+        writeFileSync(commPath, "  1     0     0 sh\n");
+        writeFileSync(argvPath, liveSnapshot);
+        const { measureMachine } = await import("../src/sources/machine.js");
+        const previousComm = process.env["USAGE_AXI_MACHINE_PS_COMM"];
+        const previousArgv = process.env["USAGE_AXI_MACHINE_PS_ARGV"];
+        process.env["USAGE_AXI_MACHINE_PS_COMM"] = commPath;
+        process.env["USAGE_AXI_MACHINE_PS_ARGV"] = argvPath;
+        try {
+          expect((await measureMachine()).suiteSlotFree).toBe(false);
+        } finally {
+          if (previousComm === undefined) delete process.env["USAGE_AXI_MACHINE_PS_COMM"];
+          else process.env["USAGE_AXI_MACHINE_PS_COMM"] = previousComm;
+          if (previousArgv === undefined) delete process.env["USAGE_AXI_MACHINE_PS_ARGV"];
+          else process.env["USAGE_AXI_MACHINE_PS_ARGV"] = previousArgv;
+        }
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        // After exit: no live python unittest process remains in ps …
+        const exitDeadline = Date.now() + 10_000;
+        let leftover = true;
+        while (Date.now() < exitDeadline) {
+          const snapshot = psArgvSnapshot();
+          leftover = snapshot
+            .split("\n")
+            .some((line) => line.includes("-m unittest") && line.includes("python3"));
+          if (!leftover) break;
+          await sleep(100);
+        }
+        expect(leftover, "python unittest process survived its run").toBe(false);
+        // … and a slot reading taken from a snapshot without the run is free.
+        writeFileSync(argvPath, "  101 /bin/sh -c sleep 1\n");
+        process.env["USAGE_AXI_MACHINE_PS_COMM"] = commPath;
+        process.env["USAGE_AXI_MACHINE_PS_ARGV"] = argvPath;
+        try {
+          expect((await measureMachine()).suiteSlotFree).toBe(true);
+        } finally {
+          delete process.env["USAGE_AXI_MACHINE_PS_COMM"];
+          delete process.env["USAGE_AXI_MACHINE_PS_ARGV"];
+        }
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
