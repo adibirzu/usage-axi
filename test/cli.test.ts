@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { main, normalizeArgv } from "../src/cli.js";
+import { main, normalizeArgv, RUN_DETACHED_HELP } from "../src/cli.js";
 import { SUPERVISOR_COMMAND } from "../src/detached.js";
 import { VERSION } from "../src/version.js";
 import {
@@ -379,6 +379,16 @@ describe("run-detached argv isolation", () => {
     expect(output).not.toContain(topMarker);
     const short = await runCli(["run-detached", "-h"]);
     expect(short).toContain(helpMarker);
+  });
+
+  it("advertises a private per-run state dir, never a predictable shared path", async () => {
+    const output = await runCli(["run-detached", "--help"]);
+    expect(output).toContain(helpMarker);
+    expect(output).not.toContain("/tmp/run1");
+    expect(output).toContain("~/.local/state/usage-axi/detached/my-run");
+
+    expect(RUN_DETACHED_HELP).not.toContain("/tmp/run1");
+    expect(RUN_DETACHED_HELP).toContain("~/.local/state/usage-axi/detached/my-run");
   });
 
   it("launches the target instead of printing the version when it carries -v", async () => {

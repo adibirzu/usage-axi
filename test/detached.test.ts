@@ -1,9 +1,24 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { fireWakeOnce, pythonUnbufferedArgs, runDetachedSupervisor } from "../src/detached.js";
+import {
+  fireWakeOnce,
+  parseDetachedArgs,
+  prepareSecureStateDir,
+  pythonUnbufferedArgs,
+  runDetachedSupervisor,
+} from "../src/detached.js";
 import { tempDir } from "./support/harness.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -205,8 +220,9 @@ describe("detached long-command wrapper (subprocess)", () => {
         }
         await waitForPidGone(running.pid as number);
         expect(existsSync(join(stateDir, "lock"))).toBe(false);
-        // Atomic writes leave no temp siblings behind.
-        expect(existsSync(`${statusPathOf(stateDir)}.tmp`)).toBe(false);
+        // Atomic writes leave no temp siblings behind. The writer uses
+        // status.json.<pid>.tmp, so scan for any *.tmp instead of one name.
+        expect(readdirSync(stateDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
       } finally {
         cleanup();
       }
@@ -514,6 +530,221 @@ describe("detached long-command wrapper (subprocess)", () => {
         expect(status.signal).toBe("SIGKILL");
         expect(status.pid).toBeTypeOf("number");
         await waitForPidGone(status.pid as number);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached hardening: state dir, log, lock, timer ceiling", () => {
+  async function expectValidationError(promise: Promise<unknown>, message: RegExp): Promise<void> {
+    let error: unknown;
+    try {
+      await promise;
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+    expect((error as Error).message).toMatch(message);
+  }
+
+  it(
+    "rejects symlinked state dirs in the launcher and the supervisor",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const real = join(dir, "real");
+      mkdirSync(real, { recursive: true });
+      const live = join(dir, "live-link");
+      symlinkSync(real, live);
+      const dangling = join(dir, "dangling-link");
+      symlinkSync(join(dir, "nowhere"), dangling);
+      try {
+        // Supervisor: both forms must fail validation before touching the target.
+        await expectValidationError(
+          runDetachedSupervisor(["--state-dir", live, "--", "/bin/true"]),
+          /state dir must not be a symlink/,
+        );
+        await expectValidationError(
+          runDetachedSupervisor(["--state-dir", dangling, "--", "/bin/true"]),
+          /state dir must not be a symlink/,
+        );
+        // The launcher must fail the same way before spawning anything:
+        // VALIDATION_ERROR exits 2; a raw Node error would exit 1.
+        const liveLaunch = await runLauncher(["run-detached", "--state-dir", live, "--", "/bin/true"]);
+        expect(liveLaunch.code).toBe(2);
+        expect(liveLaunch.stdout + liveLaunch.stderr).toContain("state dir must not be a symlink");
+        const danglingLaunch = await runLauncher(["run-detached", "--state-dir", dangling, "--", "/bin/true"]);
+        expect(danglingLaunch.code).toBe(2);
+        expect(danglingLaunch.stdout + danglingLaunch.stderr).toContain("state dir must not be a symlink");
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "tightens a loose state dir to 0700 and writes run files at 0600",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      mkdirSync(stateDir, { recursive: true, mode: 0o755 });
+      chmodSync(stateDir, 0o755);
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "30", "--",
+          "/bin/sh", "-c", "sleep 2",
+        ]);
+        const running = await waitForStatus(stateDir, false);
+        expect(running.status).toBe("running");
+        expect(statSync(stateDir).mode & 0o777).toBe(0o700);
+        expect(statSync(join(stateDir, "lock")).mode & 0o777).toBe(0o600);
+        await waitForStatus(stateDir, true);
+        expect(statSync(statusPathOf(stateDir)).mode & 0o777).toBe(0o600);
+        expect(statSync(join(stateDir, "run.log")).mode & 0o777).toBe(0o600);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it("requires the state dir to be owned by the current user", () => {
+    const { dir, cleanup } = tempDir("usage-axi-detach-");
+    try {
+      let error: unknown;
+      try {
+        prepareSecureStateDir(dir, {
+          getuid: () => 4242,
+          lstatSync: () => ({ uid: 4343, isSymbolicLink: () => false, isDirectory: () => true }),
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(Error);
+      expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+      expect((error as Error).message).toContain("owned by the current user");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it(
+    "fails the run on a pre-planted run.log symlink and never touches the target",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      try {
+        // Live symlink to a secret file: the run must fail without truncating it.
+        const stateDir = join(dir, "state-live");
+        mkdirSync(stateDir, { recursive: true });
+        const victim = join(dir, "secret.txt");
+        writeFileSync(victim, "SECRET-DATA");
+        symlinkSync(victim, join(stateDir, "run.log"));
+        const failed = await runDetachedSupervisor(["--state-dir", stateDir, "--", "/bin/echo", "hi"]);
+        expect(failed.status).toBe("failed");
+        expect(failed.error).toContain("ELOOP");
+        expect(readFileSync(victim, "utf8")).toBe("SECRET-DATA");
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+
+        // Dangling symlink: fail closed as well, and never create the target.
+        const danglingDir = join(dir, "state-dangling");
+        mkdirSync(danglingDir, { recursive: true });
+        const neverCreated = join(dir, "never-created");
+        symlinkSync(neverCreated, join(danglingDir, "run.log"));
+        const failedDangling = await runDetachedSupervisor(["--state-dir", danglingDir, "--", "/bin/echo", "hi"]);
+        expect(failedDangling.status).toBe("failed");
+        expect(failedDangling.error).toContain("ELOOP");
+        expect(existsSync(neverCreated)).toBe(false);
+        expect(existsSync(join(danglingDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it("accepts the Node timer ceiling and rejects larger budgets", () => {
+    const accepted = parseDetachedArgs(["--timeout-seconds", "2147483", "--", "true"]);
+    expect(accepted.timeoutSeconds).toBe(2_147_483);
+    for (const value of ["2147484", "9999999999"]) {
+      let error: unknown;
+      try {
+        parseDetachedArgs(["--timeout-seconds", value, "--", "true"]);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, `--timeout-seconds ${value} must be rejected`).toBeInstanceOf(Error);
+      expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+      expect((error as Error).message).toContain("2147483");
+    }
+  });
+
+  it("keeps --lock-held an internal supervisor-only flag", () => {
+    // Launcher CLI path: the catch-all rejects it like any unknown flag.
+    expect(() => parseDetachedArgs(["--lock-held", "--", "true"])).toThrowError(/unknown argument: --lock-held/);
+    // Supervisor re-entry: the flag parses into the internal option.
+    const internal = parseDetachedArgs(["--lock-held", "--", "true"], { allowInternalFlags: true });
+    expect(internal.lockHeld).toBe(true);
+    expect(internal.command).toEqual(["true"]);
+  });
+
+  it(
+    "trusts a launcher-held regular lock and refuses a planted symlink lock",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      try {
+        // A regular lock file handed over by the launcher: the run proceeds and
+        // releases the lock on every exit path.
+        const held = join(dir, "held");
+        mkdirSync(held, { recursive: true });
+        writeFileSync(join(held, "lock"), "");
+        const status = await runDetachedSupervisor(["--state-dir", held, "--lock-held", "--", "/bin/echo", "ok"]);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        expect(existsSync(join(held, "lock"))).toBe(false);
+
+        // A planted symlink lock is not a held slot: fail closed without
+        // clobbering anything.
+        const planted = join(dir, "planted");
+        mkdirSync(planted, { recursive: true });
+        const victim = join(dir, "victim.txt");
+        writeFileSync(victim, "KEEP");
+        symlinkSync(victim, join(planted, "lock"));
+        const collision = await runDetachedSupervisor(["--state-dir", planted, "--lock-held", "--", "/bin/echo", "ok"]);
+        expect(collision.status).toBe("failed");
+        expect(collision.error).toBe("another run already holds this state dir");
+        expect(existsSync(join(planted, "status.json"))).toBe(false);
+        expect(readFileSync(victim, "utf8")).toBe("KEEP");
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "lets exactly one of two concurrent launchers win the same state dir",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-");
+      const stateDir = join(dir, "state");
+      const args = [
+        "run-detached", "--state-dir", stateDir, "--timeout-seconds", "20", "--",
+        "/bin/sh", "-c", "sleep 1",
+      ];
+      try {
+        const results = await Promise.all([runLauncher(args), runLauncher(args)]);
+        const wins = results.filter((result) => result.code === 0);
+        const losses = results.filter((result) => result.code !== 0);
+        expect(wins, "exactly one launcher must report success").toHaveLength(1);
+        expect(losses).toHaveLength(1);
+        expect(losses[0].stdout + losses[0].stderr).toContain("another run already holds this state dir");
+        const finished = await waitForStatus(stateDir, true);
+        expect(finished.status).toBe("exited");
+        expect(finished.exitCode).toBe(0);
         expect(existsSync(join(stateDir, "lock"))).toBe(false);
       } finally {
         cleanup();
