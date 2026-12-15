@@ -41,6 +41,42 @@ export const EXACT_WORKER_NAMES: ReadonlySet<string> = new Set(["vibe", "mistral
 const TEST_RUNNER_RE =
   /(?:^|[\s/])(vitest|jest|mocha|ava|tap|pytest|phpunit|rspec|go test|cargo test|npm (?:run )?test|pnpm (?:run )?test|yarn (?:run )?test|bun (?:run )?test|deno test|gradle (?:run )?test|mvn (?:run )?test)(?:$|[\s])/;
 
+/**
+ * macOS Homebrew Python ships its interpreter as
+ * `.../Python.app/Contents/MacOS/Python` (basename `Python`), so a suite lock
+ * keyed only on explicit `python*` names misses real runs. Match any token
+ * whose basename is `python`, optionally versioned (`python3.11`), then scan
+ * the interpreter options until the module switch: only `-m unittest` counts.
+ * Options that consume the next token (`-W default`, `-X utf8`, `-c <code>`)
+ * are stepped over so `python -u -X dev -m unittest` matches while
+ * `python3.11 -c "print('unittest')"` and `python3.11 my_unittest_helper.py`
+ * never do.
+ */
+const PYTHON_EXE_RE = /^python(?:\d+(?:\.\d+)*)?$/i;
+
+function isPythonUnittestInvocation(args: string): boolean {
+  const tokens = args.trim().split(/\s+/);
+  if (tokens.length === 0 || tokens[0] === "") return false;
+  if (!PYTHON_EXE_RE.test(baseName(tokens[0]).toLowerCase())) return false;
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === "-m") return tokens[index + 1] === "unittest";
+    if (token === "-c") return false;
+    if (token === "-W" || token === "-X") {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    return false;
+  }
+  return false;
+}
+
+/** True when a ps argv line is a live test-suite run that must hold the suite slot. */
+export function isTestSuiteInvocation(args: string): boolean {
+  return TEST_RUNNER_RE.test(args) || isPythonUnittestInvocation(args);
+}
+
 async function runText(file: string, args: string[], mergeStderr = false): Promise<string | null> {
   const result = await runCapture(file, args, { includeStderr: mergeStderr });
   if (!result.ok) return null;
@@ -470,7 +506,7 @@ function suiteSlotFree(argvSnapshot: string | null): boolean | null {
   for (const line of argvSnapshot.split("\n")) {
     const parsed = argvFrom(line);
     if (!parsed || parsed.pid === process.pid) continue;
-    if (TEST_RUNNER_RE.test(parsed.args)) return false;
+    if (isTestSuiteInvocation(parsed.args)) return false;
   }
   return true;
 }
