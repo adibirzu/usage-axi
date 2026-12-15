@@ -105,7 +105,12 @@ atomic sentinel — the local stand-in for OpenCode's missing `state: done` back
 OpenCode itself. `--json` emits a machine-readable launcher receipt (`stateDir`,
 `statusPath`, `logPath`, `cancelPath`, `command`). The state dir may contain the command
 argv, so it defaults to
-`~/.local/state/usage-axi/detached/` with mode `0700`.
+`~/.local/state/usage-axi/detached/` with mode `0700`. An explicit `--state-dir` must be a
+real, caller-owned directory — never a symlink — and is forced to mode `0700`;
+`run.log`, `status.json`, `lock` and `wake.sentinel` are opened with `O_NOFOLLOW` at mode
+`0600`, so a pre-planted symlink can neither redirect a write nor widen permissions, and a
+held slot fails the second launcher instead of racing it. `--timeout-seconds` is capped at
+`2147483` (Node's 32-bit `setTimeout` ceiling).
 
 ### Environment
 

@@ -91,7 +91,7 @@ flags[4]:
   --state-dir, --timeout-seconds, --wake-command, --json
 examples:
   usage-axi run-detached --timeout-seconds 3600 -- python3 -m unittest discover -s tests
-  usage-axi run-detached --state-dir /tmp/run1 --wake-command 'notify-done' -- ./long-build.sh
+  usage-axi run-detached --state-dir ~/.local/state/usage-axi/detached/my-run --wake-command 'notify-done' -- ./long-build.sh
   usage-axi run-detached --json -- ./long-build.sh   # machine-readable launcher receipt
 `;
 
