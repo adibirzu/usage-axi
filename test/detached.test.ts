@@ -345,6 +345,14 @@ describe("detached long-command wrapper (subprocess)", () => {
       const hasPython = python.status === 0;
       const { dir, cleanup } = tempDir("usage-axi-detach-py-");
       const stateDir = join(dir, "state");
+      const previousComm = process.env["USAGE_AXI_MACHINE_PS_COMM"];
+      const previousArgv = process.env["USAGE_AXI_MACHINE_PS_ARGV"];
+      const restoreEnv = (): void => {
+        if (previousComm === undefined) delete process.env["USAGE_AXI_MACHINE_PS_COMM"];
+        else process.env["USAGE_AXI_MACHINE_PS_COMM"] = previousComm;
+        if (previousArgv === undefined) delete process.env["USAGE_AXI_MACHINE_PS_ARGV"];
+        else process.env["USAGE_AXI_MACHINE_PS_ARGV"] = previousArgv;
+      };
       try {
         writeFileSync(
           join(dir, "test_slow.py"),
@@ -355,74 +363,72 @@ describe("detached long-command wrapper (subprocess)", () => {
           "python3", "-m", "unittest", "discover", "-s", dir, "-q",
         ]);
         if (!hasPython) {
-          // Without a local python3 the run fails fast; the slot contract still holds.
+          // Without a local python3 the target cannot start at all: the
+          // supervisor records a failed run with no exit code and still frees
+          // the slot, rather than reporting a clean exit for a target that
+          // never ran.
           const status = await waitForStatus(stateDir, true);
-          expect(status.status).toBe("exited");
+          expect(status.status).toBe("failed");
+          expect(status.exitCode).toBeNull();
           expect(existsSync(join(stateDir, "lock"))).toBe(false);
           return;
         }
-        // While live: the ps argv snapshot must show the wrapper's python unittest
-        // child (with the forced -u) and the suite slot must read busy. The
-        // supervisor's own argv contains the command text too, so match only the
-        // child line, which carries `-u -m unittest`.
+        // The run's own status names the exact target child, so every ps line
+        // below is matched by that pid and never by a host-wide python pattern.
+        const running = await waitForStatus(stateDir, false);
+        expect(running.pid).toBeTypeOf("number");
+        const childPid = running.pid as number;
+        const pidPattern = new RegExp(`^\\s*${childPid}\\s+`);
         const deadline = Date.now() + 15_000;
-        let sawUnittestLine = false;
-        let liveSnapshot = "";
+        let childLine: string | undefined;
         while (Date.now() < deadline) {
-          liveSnapshot = psArgvSnapshot();
-          const match = liveSnapshot
+          childLine = psArgvSnapshot()
             .split("\n")
-            .find((line) => line.includes("-u -m unittest") && line.includes("python3"));
-          if (match) {
-            sawUnittestLine = true;
-            break;
-          }
+            .find((line) => pidPattern.test(line) && line.includes("-u -m unittest"));
+          if (childLine) break;
           await sleep(100);
         }
-        expect(sawUnittestLine, "live python unittest process never appeared in ps").toBe(true);
+        expect(childLine, "live python unittest child never appeared in ps").toBeTruthy();
         const commPath = join(dir, "comm.ps");
         const argvPath = join(dir, "argv.ps");
         writeFileSync(commPath, "  1     0     0 sh\n");
-        writeFileSync(argvPath, liveSnapshot);
+        // Persist only the single sanitized child line, never the full host
+        // process snapshot.
+        writeFileSync(argvPath, `${childLine ?? ""}\n`);
         const { measureMachine } = await import("../src/sources/machine.js");
-        const previousComm = process.env["USAGE_AXI_MACHINE_PS_COMM"];
-        const previousArgv = process.env["USAGE_AXI_MACHINE_PS_ARGV"];
         process.env["USAGE_AXI_MACHINE_PS_COMM"] = commPath;
         process.env["USAGE_AXI_MACHINE_PS_ARGV"] = argvPath;
         try {
           expect((await measureMachine()).suiteSlotFree).toBe(false);
         } finally {
-          if (previousComm === undefined) delete process.env["USAGE_AXI_MACHINE_PS_COMM"];
-          else process.env["USAGE_AXI_MACHINE_PS_COMM"] = previousComm;
-          if (previousArgv === undefined) delete process.env["USAGE_AXI_MACHINE_PS_ARGV"];
-          else process.env["USAGE_AXI_MACHINE_PS_ARGV"] = previousArgv;
+          restoreEnv();
         }
         const status = await waitForStatus(stateDir, true);
         expect(status.status).toBe("exited");
         expect(status.exitCode).toBe(0);
-        // After exit: no live python unittest process remains in ps …
+        // After exit: that exact child pid is gone from ps …
+        await waitForPidGone(childPid);
         const exitDeadline = Date.now() + 10_000;
         let leftover = true;
         while (Date.now() < exitDeadline) {
-          const snapshot = psArgvSnapshot();
-          leftover = snapshot
+          leftover = psArgvSnapshot()
             .split("\n")
-            .some((line) => line.includes("-m unittest") && line.includes("python3"));
+            .some((line) => pidPattern.test(line));
           if (!leftover) break;
           await sleep(100);
         }
-        expect(leftover, "python unittest process survived its run").toBe(false);
-        // … and a slot reading taken from a snapshot without the run is free.
+        expect(leftover, "python unittest child survived its run").toBe(false);
+        // … and a slot reading taken from a snapshot without that pid is free.
         writeFileSync(argvPath, "  101 /bin/sh -c sleep 1\n");
         process.env["USAGE_AXI_MACHINE_PS_COMM"] = commPath;
         process.env["USAGE_AXI_MACHINE_PS_ARGV"] = argvPath;
         try {
           expect((await measureMachine()).suiteSlotFree).toBe(true);
         } finally {
-          delete process.env["USAGE_AXI_MACHINE_PS_COMM"];
-          delete process.env["USAGE_AXI_MACHINE_PS_ARGV"];
+          restoreEnv();
         }
       } finally {
+        restoreEnv();
         cleanup();
       }
     },
