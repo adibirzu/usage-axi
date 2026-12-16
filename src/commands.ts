@@ -84,10 +84,20 @@ export async function runDetachedLauncherCommand(args: string[], _context: Conte
   ].join("\n");
 }
 
-/** Supervisor half: owns the run until a terminal status is written. */
+/**
+ * Supervisor half: owns the run until a terminal status is written. A run whose
+ * terminal `status.json` could not be published is never reported as success,
+ * even when the child itself exited `0`: the caller cannot observe the outcome,
+ * and the failure is also named on stderr.
+ */
 export async function runDetachedSupervisorCommand(args: string[]): Promise<never> {
   const status = await runDetachedSupervisor(args);
-  process.exit(status.status === "exited" && status.exitCode === 0 ? 0 : 1);
+  if (status.statusWriteError !== undefined) {
+    process.stderr.write(`usage-axi: failed to write status.json: ${status.statusWriteError}\n`);
+  }
+  process.exit(
+    status.status === "exited" && status.exitCode === 0 && status.statusWriteError === undefined ? 0 : 1,
+  );
 }
 
 /**

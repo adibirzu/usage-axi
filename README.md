@@ -113,10 +113,18 @@ held slot fails the second launcher instead of racing it. A reused `--state-dir`
 of the previous run's `cancel`, `wake.sentinel` and `status.json` under the lock before the
 new run starts, so a stale cancel cannot kill it and a stale terminal status can never be
 read as its own; a directory in any of those names is a validation error. The lock stays
-held until the whole child process group is gone, so a background grandchild that traps
-`SIGTERM` keeps the slot until the escalated `SIGKILL` reaps it, and `run.log` must be a
-regular file — a FIFO fails the run before any target is spawned. `--timeout-seconds` is
-capped at `2147483` (Node's 32-bit `setTimeout` ceiling).
+held while members remain in the child process group, so a background grandchild that traps
+`SIGTERM` — and any in-group work still running after the leader exits — keeps the slot until
+the group empties or the escalated `SIGKILL` reaps it. Children that leave the group with
+`setsid` are outside it and are not tracked. After the escalated `SIGKILL`, if the group still
+fails to clear before the supervisor's 2-second post-`SIGKILL` safety timer expires (an
+unreaped zombie or an uninterruptible task, for example), the supervisor releases the lock when
+that timer fires without confirming every group member was reaped, so a missing lock does not by
+itself guarantee that no group member survives. A run whose terminal `status.json` cannot be
+published preserves the child's real status and exit code, still releases the lock, and exits
+`1` with a `failed to write status.json` diagnostic on stderr. `run.log` must be a regular file
+— a FIFO fails the run before any target is spawned. `--timeout-seconds` is capped at `2147483`
+(Node's 32-bit `setTimeout` ceiling).
 
 ### Environment
 

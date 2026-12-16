@@ -59,6 +59,13 @@ export type DetachedStatus = {
   command: string[];
   logPath: string;
   error?: string;
+  /**
+   * Set only in memory, on the status returned to the supervisor caller, when
+   * the terminal `status.json` could not be published. It is intentionally
+   * absent from the happy path and can never appear on disk: the status is
+   * only ever written before this field is assigned.
+   */
+  statusWriteError?: string;
 };
 
 export type DetachedOptions = {
@@ -186,14 +193,20 @@ export function prepareSecureStateDir(stateDir: string, deps: SecureStateDirDeps
 }
 
 /**
- * Run the wake command at most once per state dir. The exclusive
- * `O_CREAT|O_EXCL|O_NOFOLLOW` sentinel create at mode `0600` is the atomic
+ * Reserve the single wake sentinel for a run, without spawning anything. The
+ * exclusive `O_CREAT|O_EXCL|O_NOFOLLOW` create at mode `0600` is the atomic
  * single-shot gate: exactly one caller can ever win it, so a wake hook (for
  * example an Orca wake command) fires once per run even if several exit paths
  * race, and a pre-planted sentinel symlink can neither fire nor suppress the
  * wake through a foreign file.
+ *
+ * Reservation and spawn are separate on purpose. The supervisor reserves the
+ * sentinel while it still holds `lock` and spawns the wake command only after
+ * releasing it, so a reservation can never land in a state dir a newer run has
+ * already reset, and a wake command that relaunches `run-detached` on the same
+ * state dir is never blocked by the run it is waking for.
  */
-export function fireWakeOnce(stateDir: string, wakeCommand: string): boolean {
+export function reserveWakeSentinel(stateDir: string): boolean {
   const sentinel = join(stateDir, "wake.sentinel");
   try {
     const fd = openSync(
@@ -206,11 +219,22 @@ export function fireWakeOnce(stateDir: string, wakeCommand: string): boolean {
   } catch {
     return false;
   }
+  return true;
+}
+
+/** Run the wake command detached and unreferenced. Reserves nothing. */
+export function spawnWakeCommand(wakeCommand: string): void {
   spawn("/bin/sh", ["-c", wakeCommand], {
     detached: true,
     stdio: "ignore",
     env: process.env,
   }).unref();
+}
+
+/** Reserve the wake sentinel and spawn the command as one step. */
+export function fireWakeOnce(stateDir: string, wakeCommand: string): boolean {
+  if (!reserveWakeSentinel(stateDir)) return false;
+  spawnWakeCommand(wakeCommand);
   return true;
 }
 
@@ -671,7 +695,9 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
    * status write is best-effort on purpose: a caller-planted directory (or any
    * other unwritable `status.json` shape) must never keep the lock held, leak
    * the log fd or leave the supervisor listeners attached, so the cleanup below
-   * always runs and the persistence failure is reported through `error`.
+   * always runs, the child's real status and exit code are preserved on the
+   * returned status, and the persistence failure is reported through both
+   * `error` and `statusWriteError` so the command wrapper can exit non-zero.
    */
   const finish = (status: DetachedStatusName, exitCode: number | null, signal: string | null, error?: string): void => {
     if (settled) return;
@@ -701,10 +727,15 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     try {
       writeStatusAtomic(statusPath, terminal);
     } catch (caught) {
-      if (terminal.error === undefined) {
-        terminal.error = caught instanceof Error ? caught.message : String(caught);
-      }
+      const writeError = caught instanceof Error ? caught.message : String(caught);
+      // In-memory only: the on-disk status is exactly the one that failed to
+      // publish, so this field can never be serialized.
+      terminal.statusWriteError = writeError;
+      if (terminal.error === undefined) terminal.error = writeError;
     }
+    // Reserve the wake sentinel while this run still holds the lock, so a
+    // reservation cannot land in a state dir a later run has already reset.
+    const shouldWake = options.wakeCommand !== undefined ? reserveWakeSentinel(stateDir) : false;
     try {
       unlinkSync(lockPath);
     } catch {
@@ -718,7 +749,9 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
       }
       logFd = undefined;
     }
-    if (options.wakeCommand !== undefined) fireWakeOnce(stateDir, options.wakeCommand);
+    // Spawn only after the slot is released: a wake command that relaunches
+    // `run-detached` on this state dir must be able to win the lock.
+    if (shouldWake && options.wakeCommand !== undefined) spawnWakeCommand(options.wakeCommand);
     resolveDone(terminal);
   };
 
@@ -757,14 +790,11 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
       childExited = true;
       leaderCode = code;
       leaderSignal = signal;
-      if (!terminating) {
-        finish(terminalStatusName(), code, signal);
-        return;
-      }
-      // Forced termination: the leader exiting is not the end of the run when
-      // its process group still has members (a background grandchild that
-      // trapped SIGTERM). Keep the lock and the escalation armed until the
-      // group is really gone.
+      // The leader exiting is not the end of the run while its process group
+      // still has members: a background grandchild spawned in the same group
+      // keeps `status.json` at "running", the lock held and supervision armed
+      // (timeout, cancel sentinel) until the group is really gone. This holds
+      // on a normal exit as much as on a forced one.
       if (childPid === null || !groupAlive(childPid)) {
         finish(terminalStatusName(), code, signal);
         return;
