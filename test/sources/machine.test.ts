@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   countWorkerRoots,
   foldLlamaSlots,
+  isPythonUnittestArgv,
+  isTestSuiteArgv,
   isTestSuiteInvocation,
   measureMachine,
   parseMemoryPressureFreePct,
+  parseProcCmdline,
   processTreePids,
   readFleet,
+  suiteSlotFree,
 } from "../../src/sources/machine.js";
 import {
   MACHINE_FIXTURE,
@@ -466,5 +470,80 @@ describe("vibe worker names match exactly only", () => {
     // Only pid 400 runs vibe as its command; the rest pass vibe as a flag
     // value or a positional path argument.
     expect(fleet.roots).toEqual([{ pid: 400, comm: "node", match: "vibe", via: "argv", state: "active", stateReason: "unmeasured" }]);
+  });
+});
+
+describe("suite-slot argv boundaries", () => {
+  it("splits NUL-delimited /proc cmdline into exact argv tokens", () => {
+    expect(parseProcCmdline("python3\0-m\0unittest\0")).toEqual(["python3", "-m", "unittest"]);
+    expect(
+      parseProcCmdline("/Applications/My Python/Python\0-W\0default\0-m\0unittest\0"),
+    ).toEqual(["/Applications/My Python/Python", "-W", "default", "-m", "unittest"]);
+    expect(parseProcCmdline("python3\0")).toEqual(["python3"]);
+    expect(parseProcCmdline("")).toEqual([]);
+  });
+
+  it("classifies boundary-preserved argv with spaced executable paths", () => {
+    expect(
+      isPythonUnittestArgv(["/Applications/My Python/Python", "-W", "default", "-m", "unittest"]),
+    ).toBe(true);
+    expect(
+      isPythonUnittestArgv(["/Applications/My Python/Python", "-m", "unittest", "discover", "-s", "tests"]),
+    ).toBe(true);
+    expect(isPythonUnittestArgv(["/Applications/My Python/Python", "-munittest"])).toBe(true);
+    expect(
+      isPythonUnittestArgv(["/Applications/My Python/Python", "--check-hash-based-pycs", "never", "-m", "unittest"]),
+    ).toBe(true);
+    expect(isPythonUnittestArgv(["/Applications/My Python/Python", "-c", "print('unittest')"])).toBe(false);
+    expect(isPythonUnittestArgv(["/Applications/My Python/Python", "--", "-m", "unittest"])).toBe(false);
+    expect(isPythonUnittestArgv(["/Applications/My Python/Python", "-m", "http.server"])).toBe(false);
+    expect(isPythonUnittestArgv(["python3.11", "-munittest_helper"])).toBe(false);
+    expect(isPythonUnittestArgv([])).toBe(false);
+  });
+
+  it("combines the python rule with the historical runner regex over argv", () => {
+    expect(isTestSuiteArgv(["python3", "-m", "unittest"])).toBe(true);
+    expect(isTestSuiteArgv(["node", "/x/node_modules/.bin/vitest", "run"])).toBe(true);
+    expect(isTestSuiteArgv(["pytest", "tests", "-q"])).toBe(true);
+    expect(isTestSuiteArgv(["/Applications/My Python/Python", "-m", "http.server"])).toBe(false);
+  });
+
+  it("peels a spaced comm prefix before tokenizing ps args", () => {
+    const comm = "/Users/adrianb/Library/My Python/Python";
+    expect(isTestSuiteInvocation(`${comm} -W default -m unittest`, comm)).toBe(true);
+    expect(isTestSuiteInvocation(`${comm} -m unittest discover -s tests`, comm)).toBe(true);
+    expect(isTestSuiteInvocation(`${comm} -c "import unittest"`, comm)).toBe(false);
+    expect(isTestSuiteInvocation(`${comm} -m http.server`, comm)).toBe(false);
+    // A comm that is only the start of a longer word is not peeled.
+    expect(isTestSuiteInvocation(`${comm}-helper -m unittest`, comm)).toBe(false);
+    // No comm: the historical whitespace path still classifies.
+    expect(isTestSuiteInvocation("python3.11 -m unittest")).toBe(true);
+    expect(isTestSuiteInvocation("python3.11 -m http.server")).toBe(false);
+  });
+
+  it("reads exact Linux /proc cmdline argv when a reader is provided", () => {
+    const argv =
+      "  101 /Applications/My Python/Python -W default -m unittest discover -s tests -q\n" +
+      "  102 /bin/sh -c sleep 1\n";
+    const cmdlines: Record<number, string> = {
+      101: "/Applications/My Python/Python\0-W\0default\0-m\0unittest\0discover\0-s\0tests\0-q\0",
+      102: "/bin/sh\0-c\0sleep 1\0",
+    };
+    const deps = {
+      platform: "linux" as const,
+      live: true,
+      readProcCmdline: (pid: number) => cmdlines[pid] ?? null,
+    };
+    expect(suiteSlotFree(argv, null, deps)).toBe(false);
+    expect(suiteSlotFree("  102 /bin/sh -c sleep 1\n", null, deps)).toBe(true);
+  });
+
+  it("falls back to comm-peeled ps args on macOS and on replayed snapshots", () => {
+    const comm = "  101     1    1024 /Users/adrianb/Library/My Python/Python\n";
+    const busy = "  101 /Users/adrianb/Library/My Python/Python -W default -m unittest discover -s tests -q\n";
+    expect(suiteSlotFree(busy, comm, { platform: "darwin" })).toBe(false);
+    expect(suiteSlotFree("  101 /Users/adrianb/Library/My Python/Python\n", comm, { platform: "darwin" })).toBe(true);
+    // A replayed capture must not consult this host's /proc.
+    expect(suiteSlotFree(busy, comm, { platform: "linux", live: false })).toBe(false);
   });
 });

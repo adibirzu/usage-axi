@@ -1,10 +1,15 @@
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -14,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   fireWakeOnce,
+  launchDetachedRun,
   parseDetachedArgs,
   prepareSecureStateDir,
   pythonUnbufferedArgs,
@@ -38,6 +44,7 @@ type DetachedStatus = {
   finishedAt: string | null;
   command: string[];
   logPath: string;
+  error?: string;
 };
 
 function sleep(ms: number): Promise<void> {
@@ -747,6 +754,348 @@ describe("detached hardening: state dir, log, lock, timer ceiling", () => {
         expect(finished.exitCode).toBe(0);
         expect(existsSync(join(stateDir, "lock"))).toBe(false);
       } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached forced termination: whole process group is reaped", () => {
+  it(
+    "keeps the lock until a SIGTERM-trapping grandchild is killed",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-group-");
+      const stateDir = join(dir, "state");
+      const grandPidFile = join(dir, "grand.pid");
+      try {
+        // The grandchild traps SIGTERM and survives the leader, so only the
+        // escalated SIGKILL can clear the group.
+        const grand = join(dir, "grandchild.sh");
+        writeFileSync(
+          grand,
+          `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(grandPidFile)}\nexec sleep 60\n`,
+          { mode: 0o755 },
+        );
+        const leader = join(dir, "leader.sh");
+        writeFileSync(
+          leader,
+          `#!/bin/sh\ntrap 'exit 0' TERM\n/bin/sh ${JSON.stringify(grand)} &\nwhile :; do sleep 0.1; done\n`,
+          { mode: 0o755 },
+        );
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "60", "--", "/bin/sh", leader,
+        ]);
+        const running = await waitForStatus(stateDir, false);
+        expect(running.pid).toBeTypeOf("number");
+        const leaderPid = running.pid as number;
+
+        const pidDeadline = Date.now() + 10_000;
+        while (Date.now() < pidDeadline && !existsSync(grandPidFile)) await sleep(50);
+        expect(existsSync(grandPidFile), "grandchild never recorded its pid").toBe(true);
+        const grandPid = Number(readFileSync(grandPidFile, "utf8").trim());
+        expect(Number.isInteger(grandPid) && grandPid > 0).toBe(true);
+
+        writeFileSync(join(stateDir, "cancel"), "");
+        // The leader honours SIGTERM and exits; the grandchild does not.
+        await waitForPidGone(leaderPid);
+        expect(pidAlive(grandPid), "grandchild must outlive the leader").toBe(true);
+        expect(
+          existsSync(join(stateDir, "lock")),
+          "the slot must stay held while the process group is alive",
+        ).toBe(true);
+
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("cancelled");
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForPidGone(grandPid);
+        expect(pidAlive(grandPid)).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached setup and finish cleanup isolation", () => {
+  function pidsMatching(marker: string): number[] {
+    const snapshot = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8" }).stdout ?? "";
+    const pids: number[] = [];
+    for (const line of snapshot.split("\n")) {
+      if (!line.includes(marker)) continue;
+      const match = line.match(/^\s*(\d+)\s/);
+      if (match) pids.push(Number(match[1]));
+    }
+    return pids;
+  }
+
+  it(
+    "reaps the spawned child group when the running status cannot be written",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-setup-");
+      const stateDir = join(dir, "state");
+      // Unique marker carried in the child's argv, so the test can tell whether
+      // any member of the spawned group outlived the failed setup.
+      const marker = `usage-axi-orphan-${process.pid}-${Date.now()}`;
+      mkdirSync(stateDir, { recursive: true });
+      // A non-empty directory named status.json makes every atomic write fail.
+      const statusPath = join(stateDir, "status.json");
+      mkdirSync(statusPath);
+      writeFileSync(join(statusPath, "blocker"), "x");
+      try {
+        const supervisor = spawn(
+          tsxBin,
+          [
+            cliEntry, "__detached-supervisor", "--state-dir", stateDir, "--",
+            "/bin/sh", "-c", `trap '' TERM; while :; do sleep 0.1; done # ${marker}`,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        const exited = new Promise<number | null>((resolve) => supervisor.on("close", (code) => resolve(code)));
+        expect(await exited).toBe(1);
+        expect(
+          existsSync(join(stateDir, "lock")),
+          "the lock must be released when the status write fails",
+        ).toBe(false);
+        expect(pidsMatching(marker), "the spawned child group must be reaped").toEqual([]);
+      } finally {
+        for (const pid of pidsMatching(marker)) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // Already gone.
+            }
+          }
+        }
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "releases the lock even when the terminal status cannot be written",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-finish-");
+      const stateDir = join(dir, "state");
+      try {
+        const supervisor = spawn(
+          tsxBin,
+          [cliEntry, "__detached-supervisor", "--state-dir", stateDir, "--", "/bin/sh", "-c", "sleep 30"],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        const exited = new Promise<number | null>((resolve) => supervisor.on("close", (code) => resolve(code)));
+        await waitForStatus(stateDir, false);
+        // Swap the live status for a directory so only the terminal write fails.
+        const statusPath = join(stateDir, "status.json");
+        rmSync(statusPath, { force: true });
+        mkdirSync(statusPath);
+        writeFileSync(join(statusPath, "blocker"), "x");
+        writeFileSync(join(stateDir, "cancel"), "");
+        expect(await exited).toBe(1);
+        expect(
+          existsSync(join(stateDir, "lock")),
+          "the lock must be released even when status.json cannot be written",
+        ).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached state-dir reuse", () => {
+  it(
+    "resets stale cancel, wake.sentinel and status.json before the new run",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-reuse-");
+      const stateDir = join(dir, "state");
+      const marker = join(dir, "wake-marker");
+      try {
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, "cancel"), "");
+        writeFileSync(join(stateDir, "wake.sentinel"), "");
+        writeFileSync(
+          join(stateDir, "status.json"),
+          JSON.stringify({
+            pid: 1,
+            pgid: 1,
+            supervisorPid: 1,
+            status: "exited",
+            exitCode: 0,
+            signal: null,
+            startedAt: "2000-01-01T00:00:00.000Z",
+            finishedAt: "2000-01-01T00:00:01.000Z",
+            command: ["/bin/sh", "-c", "stale-run"],
+            logPath: join(stateDir, "run.log"),
+          }),
+        );
+        const launched = await runLauncher([
+          "run-detached", "--state-dir", stateDir,
+          "--wake-command", `echo fired >> ${JSON.stringify(marker)}`,
+          "--", "/bin/sh", "-c", "echo fresh-run-output",
+        ]);
+        expect(launched.code).toBe(0);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        expect(
+          Date.parse(status.startedAt),
+          "a stale terminal status must never be read as this run's",
+        ).toBeGreaterThan(Date.parse("2000-01-01T00:00:01.000Z"));
+        expect(readFileSync(join(stateDir, "run.log"), "utf8")).toContain("fresh-run-output");
+
+        const deadline = Date.now() + 10_000;
+        let content = "";
+        while (Date.now() < deadline) {
+          if (existsSync(marker)) content = readFileSync(marker, "utf8");
+          if (content.trim().length > 0) break;
+          await sleep(100);
+        }
+        expect(
+          content.trim().split("\n"),
+          "a stale wake.sentinel must not swallow the new run's wake",
+        ).toEqual(["fired"]);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "refuses a stale run file that is a directory and releases the lock",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-reuse-dir-");
+      const stateDir = join(dir, "state");
+      try {
+        mkdirSync(join(stateDir, "cancel"), { recursive: true });
+        const launched = await runLauncher(["run-detached", "--state-dir", stateDir, "--", "/bin/true"]);
+        expect(launched.code).toBe(2);
+        expect(launched.stdout + launched.stderr).toContain("must not be a directory");
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached launcher spawn handshake", () => {
+  it(
+    "rejects and releases the lock when the supervisor spawn fails asynchronously",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-spawn-");
+      const stateDir = join(dir, "state");
+      try {
+        const failing = (() => {
+          const emitter = new EventEmitter();
+          // Keep an unhandled "error" from crashing the runner before the
+          // launcher attaches its own listener.
+          emitter.on("error", () => {});
+          (emitter as unknown as { unref: () => void }).unref = () => {};
+          process.nextTick(() => emitter.emit("error", new Error("boom spawn failure")));
+          return emitter;
+        }) as unknown as typeof spawn;
+        await expect(
+          launchDetachedRun({ stateDir, command: ["/bin/echo", "hi"] }, { spawn: failing }),
+        ).rejects.toThrow(/boom spawn failure/);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "resolves after the supervisor reports spawn, without waiting for it to exit",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-spawn-ok-");
+      const stateDir = join(dir, "state");
+      try {
+        let unrefCalled = false;
+        const slowSpawn = (() => {
+          const emitter = new EventEmitter();
+          (emitter as unknown as { unref: () => void }).unref = () => {
+            unrefCalled = true;
+          };
+          setTimeout(() => emitter.emit("spawn"), 150);
+          return emitter;
+        }) as unknown as typeof spawn;
+        const startedAt = Date.now();
+        const resolved = await launchDetachedRun(
+          { stateDir, command: ["/bin/true"] },
+          { spawn: slowSpawn },
+        );
+        const elapsed = Date.now() - startedAt;
+        expect(resolved).toBe(stateDir);
+        expect(elapsed).toBeGreaterThanOrEqual(120);
+        expect(unrefCalled).toBe(true);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached run.log must be a regular file", () => {
+  it(
+    "fails fast on a reader-less FIFO instead of blocking in open",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-fifo-");
+      const stateDir = join(dir, "state");
+      mkdirSync(stateDir, { recursive: true });
+      try {
+        const made = spawnSync("mkfifo", [join(stateDir, "run.log")], { encoding: "utf8" });
+        expect(made.status, "mkfifo is required for this test").toBe(0);
+        const result = spawnSync(
+          tsxBin,
+          [cliEntry, "__detached-supervisor", "--state-dir", stateDir, "--", "/bin/echo", "hi"],
+          { timeout: 3_000, killSignal: "SIGKILL", encoding: "utf8" },
+        );
+        expect(
+          result.signal,
+          "the supervisor must not block on a reader-less FIFO",
+        ).toBeNull();
+        expect(readStatus(stateDir)?.status).toBe("failed");
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "rejects a FIFO that already has a reader before spawning the target",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-fifo-reader-");
+      const stateDir = join(dir, "state");
+      const fifo = join(stateDir, "run.log");
+      const marker = join(dir, "target-ran");
+      let reader: number | undefined;
+      mkdirSync(stateDir, { recursive: true });
+      try {
+        const made = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
+        expect(made.status, "mkfifo is required for this test").toBe(0);
+        reader = openSync(fifo, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+        const status = await runDetachedSupervisor([
+          "--state-dir", stateDir, "--", "/bin/sh", "-c", `echo ran > ${JSON.stringify(marker)}`,
+        ]);
+        expect(status.status).toBe("failed");
+        expect(status.error ?? "").toContain("regular file");
+        expect(existsSync(marker), "the target must never run").toBe(false);
+        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+      } finally {
+        if (reader !== undefined) closeSync(reader);
         cleanup();
       }
     },
