@@ -242,7 +242,7 @@ describe("detached long-command wrapper (subprocess)", () => {
           expect(log, `log line ${index}`).toContain(`line-${index}`);
         }
         await waitForPidGone(running.pid as number);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
         // Atomic writes leave no temp siblings behind. The writer uses
         // status.json.<pid>.tmp, so scan for any *.tmp instead of one name.
         expect(readdirSync(stateDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
@@ -269,7 +269,7 @@ describe("detached long-command wrapper (subprocess)", () => {
         expect(["SIGTERM", "SIGKILL"]).toContain(status.signal);
         expect(status.pid).toBeTypeOf("number");
         await waitForPidGone(status.pid as number);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -293,7 +293,7 @@ describe("detached long-command wrapper (subprocess)", () => {
         expect(status.exitCode).toBeNull();
         expect(status.pid).toBeTypeOf("number");
         await waitForPidGone(status.pid as number);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -314,7 +314,26 @@ describe("detached long-command wrapper (subprocess)", () => {
         expect(status.status).toBe("failed");
         expect(status.exitCode).toBeNull();
         expect(status.signal).toBeNull();
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "records failed with no exit code when the executable path does not exist",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-missing-exe-");
+      const stateDir = join(dir, "state");
+      const missing = join(dir, "definitely-not-a-binary");
+      try {
+        const status = await runDetachedSupervisor(["--state-dir", stateDir, "--", missing]);
+        expect(status.status).toBe("failed");
+        expect(status.exitCode).toBeNull();
+        expect(status.error ?? "").not.toBe("");
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -358,7 +377,16 @@ describe("detached long-command wrapper (subprocess)", () => {
     "holds the suite slot while a python unittest run is live and frees it after exit",
     async () => {
       const python = spawnSync("python3", ["--version"], { encoding: "utf8" });
-      const hasPython = python.status === 0;
+      // Only a genuinely missing interpreter takes the missing-python3 branch.
+      // A present-but-broken shim or venv must fail this test loudly instead of
+      // silently switching which assertion runs.
+      const pythonMissing = (python.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+      if (!pythonMissing) {
+        expect(
+          python.status,
+          "python3 is installed but not working; this test needs a working python3",
+        ).toBe(0);
+      }
       const { dir, cleanup } = tempDir("usage-axi-detach-py-");
       const stateDir = join(dir, "state");
       const previousComm = process.env["USAGE_AXI_MACHINE_PS_COMM"];
@@ -378,7 +406,7 @@ describe("detached long-command wrapper (subprocess)", () => {
           "run-detached", "--state-dir", stateDir, "--",
           "python3", "-m", "unittest", "discover", "-s", dir, "-q",
         ]);
-        if (!hasPython) {
+        if (pythonMissing) {
           // Without a local python3 the target cannot start at all: the
           // supervisor records a failed run with no exit code and still frees
           // the slot, rather than reporting a clean exit for a target that
@@ -386,7 +414,7 @@ describe("detached long-command wrapper (subprocess)", () => {
           const status = await waitForStatus(stateDir, true);
           expect(status.status).toBe("failed");
           expect(status.exitCode).toBeNull();
-          expect(existsSync(join(stateDir, "lock"))).toBe(false);
+          await waitForLockGone(stateDir);
           return;
         }
         // The run's own status names the exact target child, so every ps line
@@ -534,7 +562,7 @@ describe("detached long-command wrapper (subprocess)", () => {
         const finished = await waitForStatus(stateDir, true);
         expect(finished.status).toBe("exited");
         expect(finished.exitCode).toBe(0);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -559,7 +587,7 @@ describe("detached long-command wrapper (subprocess)", () => {
         expect(status.signal).toBe("SIGKILL");
         expect(status.pid).toBeTypeOf("number");
         await waitForPidGone(status.pid as number);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -677,7 +705,7 @@ describe("detached hardening: state dir, log, lock, timer ceiling", () => {
         expect(failed.status).toBe("failed");
         expect(failed.error).toContain("ELOOP");
         expect(readFileSync(victim, "utf8")).toBe("SECRET-DATA");
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
 
         // Dangling symlink: fail closed as well, and never create the target.
         const danglingDir = join(dir, "state-dangling");
@@ -688,7 +716,7 @@ describe("detached hardening: state dir, log, lock, timer ceiling", () => {
         expect(failedDangling.status).toBe("failed");
         expect(failedDangling.error).toContain("ELOOP");
         expect(existsSync(neverCreated)).toBe(false);
-        expect(existsSync(join(danglingDir, "lock"))).toBe(false);
+        await waitForLockGone(danglingDir);
       } finally {
         cleanup();
       }
@@ -734,7 +762,7 @@ describe("detached hardening: state dir, log, lock, timer ceiling", () => {
         const status = await runDetachedSupervisor(["--state-dir", held, "--lock-held", "--", "/bin/echo", "ok"]);
         expect(status.status).toBe("exited");
         expect(status.exitCode).toBe(0);
-        expect(existsSync(join(held, "lock"))).toBe(false);
+        await waitForLockGone(held);
 
         // A planted symlink lock is not a held slot: fail closed without
         // clobbering anything.
@@ -774,7 +802,7 @@ describe("detached hardening: state dir, log, lock, timer ceiling", () => {
         const finished = await waitForStatus(stateDir, true);
         expect(finished.status).toBe("exited");
         expect(finished.exitCode).toBe(0);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -829,7 +857,7 @@ describe("detached forced termination: whole process group is reaped", () => {
 
         const status = await waitForStatus(stateDir, true);
         expect(status.status).toBe("cancelled");
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
         await waitForPidGone(grandPid);
         expect(pidAlive(grandPid)).toBe(false);
       } finally {
@@ -876,10 +904,7 @@ describe("detached setup and finish cleanup isolation", () => {
         );
         const exited = new Promise<number | null>((resolve) => supervisor.on("close", (code) => resolve(code)));
         expect(await exited).toBe(1);
-        expect(
-          existsSync(join(stateDir, "lock")),
-          "the lock must be released when the status write fails",
-        ).toBe(false);
+        await waitForLockGone(stateDir);
         expect(pidsMatching(marker), "the spawned child group must be reaped").toEqual([]);
       } finally {
         for (const pid of pidsMatching(marker)) {
@@ -919,10 +944,7 @@ describe("detached setup and finish cleanup isolation", () => {
         writeFileSync(join(statusPath, "blocker"), "x");
         writeFileSync(join(stateDir, "cancel"), "");
         expect(await exited).toBe(1);
-        expect(
-          existsSync(join(stateDir, "lock")),
-          "the lock must be released even when status.json cannot be written",
-        ).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -1000,7 +1022,7 @@ describe("detached state-dir reuse", () => {
         const launched = await runLauncher(["run-detached", "--state-dir", stateDir, "--", "/bin/true"]);
         expect(launched.code).toBe(2);
         expect(launched.stdout + launched.stderr).toContain("must not be a directory");
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -1028,7 +1050,7 @@ describe("detached launcher spawn handshake", () => {
         await expect(
           launchDetachedRun({ stateDir, command: ["/bin/echo", "hi"] }, { spawn: failing }),
         ).rejects.toThrow(/boom spawn failure/);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -1088,7 +1110,7 @@ describe("detached run.log must be a regular file", () => {
           "the supervisor must not block on a reader-less FIFO",
         ).toBeNull();
         expect(readStatus(stateDir)?.status).toBe("failed");
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         cleanup();
       }
@@ -1115,7 +1137,7 @@ describe("detached run.log must be a regular file", () => {
         expect(status.status).toBe("failed");
         expect(status.error ?? "").toContain("regular file");
         expect(existsSync(marker), "the target must never run").toBe(false);
-        expect(existsSync(join(stateDir, "lock"))).toBe(false);
+        await waitForLockGone(stateDir);
       } finally {
         if (reader !== undefined) closeSync(reader);
         cleanup();
