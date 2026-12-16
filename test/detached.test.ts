@@ -105,6 +105,22 @@ async function waitForPidGone(pid: number, timeoutMs = 10_000): Promise<void> {
   throw new Error(`pid ${pid} still alive after ${timeoutMs}ms`);
 }
 
+/**
+ * Wait for the run slot to be released. A terminal `status.json` is written
+ * before `lock` is unlinked, so a fast observer can see the terminal status in
+ * the window where the slot is still held; polling here keeps that ordering
+ * out of the assertion while a real lock leak still fails.
+ */
+async function waitForLockGone(stateDir: string, timeoutMs = 5_000): Promise<void> {
+  const lockPath = join(stateDir, "lock");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!existsSync(lockPath)) return;
+    await sleep(50);
+  }
+  throw new Error(`lock was still held ${timeoutMs}ms after the terminal status was written`);
+}
+
 function psArgvSnapshot(): string {
   const result = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8" });
   return result.stdout ?? "";
@@ -1102,6 +1118,318 @@ describe("detached run.log must be a regular file", () => {
         expect(existsSync(join(stateDir, "lock"))).toBe(false);
       } finally {
         if (reader !== undefined) closeSync(reader);
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached terminal status publication failure (Round 5)", () => {
+  /**
+   * A caller-owned `--state-dir` can make `status.json` unwritable at any
+   * moment. The run must still clean up, but it must also keep the child's
+   * real outcome and report that the terminal status was never published.
+   */
+  function blockStatusWrites(stateDir: string): void {
+    const statusPath = statusPathOf(stateDir);
+    rmSync(statusPath, { force: true });
+    mkdirSync(statusPath);
+    writeFileSync(join(statusPath, "blocker"), "x");
+  }
+
+  it(
+    "preserves the child status and exit code and reports the failed status write",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-status-");
+      const stateDir = join(dir, "state");
+      try {
+        const supervisor = runDetachedSupervisor([
+          "--state-dir", stateDir, "--", "/bin/sh", "-c", "sleep 1; exit 0",
+        ]);
+        await waitForStatus(stateDir, false);
+        blockStatusWrites(stateDir);
+        const status = await supervisor;
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        expect(
+          status.statusWriteError ?? "",
+          "an unpublishable terminal status must be reported on the returned status",
+        ).not.toBe("");
+        await waitForLockGone(stateDir);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "exits 1 and explains the failure on stderr when the terminal status cannot be written",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-status-cli-");
+      const stateDir = join(dir, "state");
+      try {
+        const supervisor = spawn(
+          tsxBin,
+          [cliEntry, "__detached-supervisor", "--state-dir", stateDir, "--", "/bin/sh", "-c", "sleep 1; exit 0"],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stderr = "";
+        supervisor.stderr.on("data", (chunk) => (stderr += chunk));
+        const exited = new Promise<number | null>((resolve) => supervisor.on("close", (code) => resolve(code)));
+        await waitForStatus(stateDir, false);
+        blockStatusWrites(stateDir);
+        expect(
+          await exited,
+          "a child that exited 0 must not make the supervisor report success when status.json was never published",
+        ).toBe(1);
+        expect(stderr).toContain("failed to write status.json");
+        await waitForLockGone(stateDir);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached leader exit with surviving group members (Round 5)", () => {
+  const leader = (grandPidFile: string, seconds: string): string =>
+    `sleep ${seconds} & echo $! > ${JSON.stringify(grandPidFile)}; exit 0`;
+
+  /**
+   * The first readable `status.json`, whichever state it is in. A leader that
+   * exits at once can race the first `running` poll, and the test only needs
+   * the leader pid from it.
+   */
+  async function waitForStatusRecord(stateDir: string, timeoutMs = 20_000): Promise<DetachedStatus> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const status = readStatus(stateDir);
+      if (status) return status;
+      await sleep(50);
+    }
+    throw new Error(`no status.json appeared within ${timeoutMs}ms`);
+  }
+
+  async function waitForGrandPid(grandPidFile: string): Promise<number> {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !existsSync(grandPidFile)) await sleep(50);
+    expect(existsSync(grandPidFile), "the background group member never recorded its pid").toBe(true);
+    const pid = Number(readFileSync(grandPidFile, "utf8").trim());
+    expect(Number.isInteger(pid) && pid > 0).toBe(true);
+    return pid;
+  }
+
+  it(
+    "keeps running and holds the lock while an in-group background child outlives the leader",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-survivor-");
+      const stateDir = join(dir, "state");
+      const grandPidFile = join(dir, "grand.pid");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "30", "--",
+          "/bin/sh", "-c", leader(grandPidFile, "3"),
+        ]);
+        const record = await waitForStatusRecord(stateDir);
+        expect(record.pid).toBeTypeOf("number");
+        const leaderPid = record.pid as number;
+        const grandPid = await waitForGrandPid(grandPidFile);
+        await waitForPidGone(leaderPid);
+        expect(pidAlive(grandPid), "the background child must outlive the leader").toBe(true);
+        // Give a supervisor that finishes on leader exit the time to do it.
+        await sleep(400);
+        expect(pidAlive(grandPid), "the background child is still alive").toBe(true);
+        expect(
+          readStatus(stateDir)?.status,
+          "the run must stay running while the child process group still has members",
+        ).toBe("running");
+        expect(
+          existsSync(join(stateDir, "lock")),
+          "the slot must stay held while the child process group still has members",
+        ).toBe(true);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        await waitForLockGone(stateDir);
+        await waitForPidGone(grandPid);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "cancels a run whose leader already exited while a background group member survives",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-survivor-cancel-");
+      const stateDir = join(dir, "state");
+      const grandPidFile = join(dir, "grand.pid");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "60", "--",
+          "/bin/sh", "-c", leader(grandPidFile, "30"),
+        ]);
+        const record = await waitForStatusRecord(stateDir);
+        expect(record.pid).toBeTypeOf("number");
+        const grandPid = await waitForGrandPid(grandPidFile);
+        await waitForPidGone(record.pid as number);
+        await sleep(400);
+        expect(pidAlive(grandPid), "the background child must outlive the leader").toBe(true);
+        writeFileSync(join(stateDir, "cancel"), "");
+        const status = await waitForStatus(stateDir, true);
+        expect(
+          status.status,
+          "cancel must still terminate a group whose leader already exited",
+        ).toBe("cancelled");
+        await waitForPidGone(grandPid);
+        expect(pidAlive(grandPid), "the surviving group member must be reaped").toBe(false);
+        await waitForLockGone(stateDir);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "times out a run whose leader already exited while a background group member survives",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-detach-survivor-timeout-");
+      const stateDir = join(dir, "state");
+      const grandPidFile = join(dir, "grand.pid");
+      try {
+        await runLauncher([
+          "run-detached", "--state-dir", stateDir, "--timeout-seconds", "1", "--",
+          "/bin/sh", "-c", leader(grandPidFile, "30"),
+        ]);
+        const record = await waitForStatusRecord(stateDir);
+        expect(record.pid).toBeTypeOf("number");
+        const grandPid = await waitForGrandPid(grandPidFile);
+        await waitForPidGone(record.pid as number);
+        const status = await waitForStatus(stateDir, true);
+        expect(
+          status.status,
+          "--timeout-seconds must still bound a group whose leader already exited",
+        ).toBe("timed_out");
+        await waitForPidGone(grandPid);
+        await waitForLockGone(stateDir);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("detached wake reservation and spawn split (Round 5)", () => {
+  type WakeSplit = {
+    reserveWakeSentinel: (stateDir: string) => boolean;
+    spawnWakeCommand: (wakeCommand: string) => void;
+  };
+
+  /**
+   * The reservation and the spawn must be separate steps: the supervisor
+   * reserves the sentinel while it still holds the lock, releases the lock,
+   * and only then spawns the wake. A single `fireWakeOnce` cannot express that
+   * ordering.
+   */
+  async function wakeSplit(): Promise<WakeSplit> {
+    const mod = (await import("../src/detached.js")) as unknown as Partial<WakeSplit>;
+    if (typeof mod.reserveWakeSentinel !== "function" || typeof mod.spawnWakeCommand !== "function") {
+      throw new Error("detached must export reserveWakeSentinel and spawnWakeCommand");
+    }
+    return { reserveWakeSentinel: mod.reserveWakeSentinel, spawnWakeCommand: mod.spawnWakeCommand };
+  }
+
+  async function waitForMarker(marker: string, expected: string[], timeoutMs = 10_000): Promise<string[]> {
+    const deadline = Date.now() + timeoutMs;
+    let lines: string[] = [];
+    while (Date.now() < deadline) {
+      if (existsSync(marker)) lines = readFileSync(marker, "utf8").trim().split("\n").filter(Boolean);
+      if (expected.every((line) => lines.includes(line))) return lines;
+      await sleep(50);
+    }
+    return lines;
+  }
+
+  it(
+    "reserves the wake sentinel once and spawns the command as a separate step",
+    async () => {
+      const { reserveWakeSentinel, spawnWakeCommand } = await wakeSplit();
+      const { dir, cleanup } = tempDir("usage-axi-wake-split-");
+      const marker = join(dir, "wake-marker");
+      try {
+        expect(reserveWakeSentinel(dir)).toBe(true);
+        expect(existsSync(join(dir, "wake.sentinel"))).toBe(true);
+        expect(statSync(join(dir, "wake.sentinel")).mode & 0o777).toBe(0o600);
+        expect(reserveWakeSentinel(dir), "the sentinel is a single-shot reservation").toBe(false);
+
+        // Spawning is independent: it must run the command and never reserve a
+        // sentinel on its own, so the supervisor alone decides who wakes.
+        const other = join(dir, "other");
+        mkdirSync(other, { recursive: true });
+        spawnWakeCommand(`echo spawned >> ${JSON.stringify(marker)}`);
+        expect(await waitForMarker(marker, ["spawned"])).toEqual(["spawned"]);
+        expect(existsSync(join(other, "wake.sentinel"))).toBe(false);
+      } finally {
+        cleanup();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "relaunches the same state dir from its own wake command and still fires the second wake",
+    async () => {
+      const { dir, cleanup } = tempDir("usage-axi-wake-relaunch-");
+      const stateDir = join(dir, "state");
+      const marker = join(dir, "wake-marker");
+      const targetMarker = join(dir, "run2-target");
+      const run2Script = join(dir, "run2-target.sh");
+      const run2Wake = `echo run2 >> ${JSON.stringify(marker)}`;
+      try {
+        writeFileSync(
+          run2Script,
+          `#!/bin/sh\necho run2-target\necho run2-target >> ${JSON.stringify(targetMarker)}\n`,
+          { mode: 0o755 },
+        );
+        // Run 1 wakes, records its own marker and immediately relaunches the
+        // same state dir with its own wake command. Run 2 can only start if run
+        // 1 released the lock before spawning its wake, and run 2's wake can
+        // only fire if run 1's reservation did not land in run 2's state dir.
+        const relaunch = [
+          JSON.stringify(process.execPath),
+          JSON.stringify(tsxBin),
+          JSON.stringify(cliEntry),
+          "run-detached",
+          "--state-dir", JSON.stringify(stateDir),
+          "--wake-command", JSON.stringify(run2Wake),
+          "--",
+          "/bin/sh", JSON.stringify(run2Script),
+        ].join(" ");
+        const launched = await runLauncher([
+          "run-detached", "--state-dir", stateDir,
+          "--wake-command", `echo run1 >> ${JSON.stringify(marker)}; ${relaunch}`,
+          "--", "/bin/true",
+        ]);
+        expect(launched.code).toBe(0);
+
+        expect(
+          await waitForMarker(marker, ["run1", "run2"], 20_000),
+          "the relaunched run must execute its own wake command too",
+        ).toEqual(["run1", "run2"]);
+        const status = await waitForStatus(stateDir, true);
+        expect(status.command).toEqual(["/bin/sh", run2Script]);
+        expect(status.status).toBe("exited");
+        expect(status.exitCode).toBe(0);
+        expect(readFileSync(targetMarker, "utf8")).toContain("run2-target");
+        expect(readFileSync(join(stateDir, "run.log"), "utf8")).toContain("run2-target");
+        await waitForLockGone(stateDir);
+      } finally {
         cleanup();
       }
     },
