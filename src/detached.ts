@@ -5,6 +5,7 @@ import {
   constants,
   existsSync,
   fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -314,21 +315,78 @@ function defaultStateDir(): string {
 }
 
 /**
+ * Per-run files that belong to exactly one run. Reusing a `--state-dir` must
+ * never let the previous run's terminal artifacts leak into this one: a stale
+ * `cancel` would cancel run 2 immediately, a stale `wake.sentinel` would
+ * silently swallow its wake command, and a stale `status.json` would let a
+ * caller polling right after launch read run 1's terminal status as run 2's.
+ */
+const STALE_RUN_FILES = ["cancel", "wake.sentinel", "status.json"] as const;
+
+/**
+ * Remove the per-run files left by an earlier run in the same state dir. Must
+ * run while this launcher holds `lock`, strictly before the supervisor is
+ * spawned and before the receipt returns, so it can never delete a `cancel`
+ * file a caller creates after launch and can never race a live run.
+ *
+ * `lstat` (not `stat`) inspects the entry itself, and `unlinkSync` removes
+ * regular files and symlinks without following a symlink target. A directory
+ * in one of those names is a caller error, never something to delete.
+ */
+function resetStaleRunFiles(stateDir: string): void {
+  for (const name of STALE_RUN_FILES) {
+    const filePath = join(stateDir, name);
+    let probe: ReturnType<typeof lstatSync>;
+    try {
+      probe = lstatSync(filePath);
+    } catch (error) {
+      if (isEnoent(error)) continue;
+      throw error;
+    }
+    if (probe.isDirectory()) {
+      throw new AxiError(
+        `${name} inside the state dir must not be a directory`,
+        "VALIDATION_ERROR",
+        ["Remove that directory or pass a fresh --state-dir"],
+      );
+    }
+    try {
+      unlinkSync(filePath);
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+    }
+  }
+}
+
+/** Injectable supervisor spawn, so the launcher handshake is unit-testable. */
+export type LaunchDetachedDeps = {
+  spawn?: typeof spawn;
+};
+
+/**
  * Spawn the supervisor in a brand-new session (`detached: true`), so the
  * caller's process-group SIGTERM cleanup never reaches it. Returns the state
  * directory that now owns the run. The exec path is re-entered with the
  * current execArgv, which keeps the tsx loader intact under development and
  * is a plain node re-entry under the built `dist` bin.
  *
- * The state dir is forced to a real caller-owned `0700` directory first, and
- * the `lock` slot is then won atomically with `O_CREAT|O_EXCL|O_NOFOLLOW`
- * before anything is spawned: two concurrent launchers can no longer both
- * pass an existence probe and both report success. The supervisor is re-entered
- * with `--lock-held` and verifies the regular-file lock this call created, so
- * the slot is released on every supervisor exit path and never leaks on a
- * spawn failure.
+ * The state dir is forced to a real caller-owned `0700` directory first, the
+ * `lock` slot is then won atomically with `O_CREAT|O_EXCL|O_NOFOLLOW`, and the
+ * previous run's `cancel`/`wake.sentinel`/`status.json` are cleared under that
+ * lock: two concurrent launchers can no longer both pass an existence probe
+ * and both report success, and a reused state dir starts clean.
+ *
+ * The supervisor is re-entered with `--lock-held` and verifies the regular-file
+ * lock this call created, so the slot is released on every supervisor exit path
+ * and never leaks on a spawn failure. This resolves only once the OS reported
+ * the supervisor spawn (`"spawn"`), never on supervisor exit or target
+ * completion, so the launcher still returns immediately; an asynchronous
+ * spawn failure releases the lock and rejects instead of leaking the slot.
  */
-export function launchDetachedRun(options: DetachedOptions): string {
+export async function launchDetachedRun(
+  options: DetachedOptions,
+  deps: LaunchDetachedDeps = {},
+): Promise<string> {
   const stateDir = prepareSecureStateDir(options.stateDir ?? defaultStateDir());
   const lockPath = join(stateDir, "lock");
   let lockFd: number;
@@ -359,6 +417,12 @@ export function launchDetachedRun(options: DetachedOptions): string {
       "Run through the usage-axi bin, not an eval or REPL",
     ]);
   }
+  try {
+    resetStaleRunFiles(stateDir);
+  } catch (error) {
+    releaseLock();
+    throw error;
+  }
   const supervisorArgs = [
     SUPERVISOR_COMMAND,
     "--state-dir", stateDir,
@@ -368,12 +432,26 @@ export function launchDetachedRun(options: DetachedOptions): string {
     "--",
     ...options.command,
   ];
+  const spawnSupervisor = deps.spawn ?? spawn;
   try {
-    spawn(process.execPath, [...process.execArgv, entry, ...supervisorArgs], {
-      detached: true,
-      stdio: "ignore",
-      env: process.env,
-    }).unref();
+    await new Promise<void>((resolve, reject) => {
+      const supervisor = spawnSupervisor(
+        process.execPath,
+        [...process.execArgv, entry, ...supervisorArgs],
+        { detached: true, stdio: "ignore", env: process.env },
+      );
+      const onSpawn = (): void => {
+        supervisor.off("error", onError);
+        supervisor.unref();
+        resolve();
+      };
+      const onError = (error: Error): void => {
+        supervisor.off("spawn", onSpawn);
+        reject(error);
+      };
+      supervisor.once("spawn", onSpawn);
+      supervisor.once("error", onError);
+    });
   } catch (error) {
     // Never leak the slot when the supervisor cannot be launched.
     releaseLock();
@@ -420,12 +498,19 @@ function writeStatusAtomic(statusPath: string, status: DetachedStatus): void {
   }
 }
 
-function pidAlive(pid: number): boolean {
+/**
+ * True while any process still belongs to the process group `pgid`. `kill(0)`
+ * only probes: success or `EPERM` means the group exists (EPERM is a live group
+ * we may not signal), and `ESRCH` is the one answer that means it is gone.
+ * This is the check that makes a surviving grandchild observable after its
+ * group leader exited.
+ */
+function groupAlive(pgid: number): boolean {
   try {
-    process.kill(pid, 0);
+    process.kill(-pgid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH";
   }
 }
 
@@ -502,16 +587,26 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
   let timedOut = false;
   let cancelled = false;
   let terminating = false;
+  let setupFailed = false;
+  let setupError: string | undefined;
+  let escalatedToKill = false;
   let childExited = false;
+  let leaderCode: number | null = null;
+  let leaderSignal: string | null = null;
   let childPid: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
+  let sigkillSafety: ReturnType<typeof setTimeout> | undefined;
   let poll: ReturnType<typeof setInterval> | undefined;
+  let groupPoll: ReturnType<typeof setInterval> | undefined;
   let logFd: number | undefined;
   let resolveDone!: (status: DetachedStatus) => void;
   const done = new Promise<DetachedStatus>((resolve) => {
     resolveDone = resolve;
   });
+
+  const terminalStatusName = (): DetachedStatusName =>
+    setupFailed ? "failed" : timedOut ? "timed_out" : cancelled ? "cancelled" : "exited";
 
   const killGroup = (signal: NodeJS.Signals): void => {
     if (childPid === null) return;
@@ -527,6 +622,10 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
    * sentinel, supervisor signal): SIGTERM once, stop the cancel poll and the
    * timeout clock, then escalate to SIGKILL after 2s so a child trapping or
    * ignoring SIGTERM can neither hang the run nor leak the lock.
+   *
+   * The escalation checks whether the process group is alive, not whether the
+   * leader exited: a leader that obeying SIGTERM can leave a background
+   * grandchild behind, and that grandchild must still be killed.
    */
   const terminateChildGroup = (): void => {
     if (terminating) return;
@@ -541,7 +640,18 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     }
     killGroup("SIGTERM");
     escalation = setTimeout(() => {
-      if (!childExited && childPid !== null && pidAlive(childPid)) killGroup("SIGKILL");
+      if (childPid === null || !groupAlive(childPid)) {
+        if (childExited) finish(terminalStatusName(), leaderCode, leaderSignal);
+        return;
+      }
+      escalatedToKill = true;
+      killGroup("SIGKILL");
+      // Last-resort bound: an unkillable (D-state) group member must not hold
+      // supervision and the lock forever. Ref'd so the supervisor survives to
+      // record the terminal status.
+      sigkillSafety = setTimeout(() => {
+        finish(terminalStatusName(), leaderCode, leaderSignal);
+      }, 2000);
     }, 2000);
     escalation.unref();
   };
@@ -556,29 +666,45 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     process.exit(1);
   };
 
+  /**
+   * Write the one terminal status and release everything this run owns. The
+   * status write is best-effort on purpose: a caller-planted directory (or any
+   * other unwritable `status.json` shape) must never keep the lock held, leak
+   * the log fd or leave the supervisor listeners attached, so the cleanup below
+   * always runs and the persistence failure is reported through `error`.
+   */
   const finish = (status: DetachedStatusName, exitCode: number | null, signal: string | null, error?: string): void => {
     if (settled) return;
     settled = true;
     if (timer !== undefined) clearTimeout(timer);
     if (escalation !== undefined) clearTimeout(escalation);
+    if (sigkillSafety !== undefined) clearTimeout(sigkillSafety);
     if (poll !== undefined) clearInterval(poll);
+    if (groupPoll !== undefined) clearInterval(groupPoll);
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);
     process.off("uncaughtException", onUncaught);
+    const message = error ?? setupError;
     const terminal: DetachedStatus = {
       pid: childPid,
       pgid: childPid,
       supervisorPid: process.pid,
       status,
       exitCode,
-      signal,
+      signal: signal ?? (escalatedToKill ? "SIGKILL" : null),
       startedAt,
       finishedAt: new Date().toISOString(),
       command: options.command,
       logPath,
-      ...(error !== undefined ? { error } : {}),
+      ...(message !== undefined ? { error: message } : {}),
     };
-    writeStatusAtomic(statusPath, terminal);
+    try {
+      writeStatusAtomic(statusPath, terminal);
+    } catch (caught) {
+      if (terminal.error === undefined) {
+        terminal.error = caught instanceof Error ? caught.message : String(caught);
+      }
+    }
     try {
       unlinkSync(lockPath);
     } catch {
@@ -603,12 +729,24 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
   const command = pythonUnbufferedArgs(options.command);
   try {
     // O_NOFOLLOW fails the run (ELOOP) instead of following a pre-planted
-    // run.log symlink into a secret or arbitrary file; fchmod enforces 0600 on
-    // the verified non-symlink fd regardless of umask or a pre-existing mode.
-    const logFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+    // run.log symlink into a secret or arbitrary file; O_NONBLOCK keeps a
+    // pre-planted FIFO from blocking `open` forever (a reader-less FIFO fails
+    // at once with ENXIO); fchmod enforces 0600 on the verified non-symlink fd
+    // regardless of umask or a pre-existing mode. The regular-file check runs
+    // before anything is spawned, so a socket or device at run.log can never
+    // become the child's stdout.
+    const logFlags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_TRUNC |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0);
     const logFdValue = openSync(logPath, logFlags, 0o600);
-    fchmodSync(logFdValue, 0o600);
     logFd = logFdValue;
+    if (!fstatSync(logFdValue).isFile()) {
+      throw new Error("run.log must be a regular file");
+    }
+    fchmodSync(logFdValue, 0o600);
     const child = spawn(command[0], command.slice(1), {
       detached: true,
       stdio: ["ignore", logFdValue, logFdValue],
@@ -617,15 +755,35 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
     childPid = child.pid ?? null;
     child.on("exit", (code, signal) => {
       childExited = true;
-      const status: DetachedStatusName = timedOut ? "timed_out" : cancelled ? "cancelled" : "exited";
-      finish(status, code, signal);
+      leaderCode = code;
+      leaderSignal = signal;
+      if (!terminating) {
+        finish(terminalStatusName(), code, signal);
+        return;
+      }
+      // Forced termination: the leader exiting is not the end of the run when
+      // its process group still has members (a background grandchild that
+      // trapped SIGTERM). Keep the lock and the escalation armed until the
+      // group is really gone.
+      if (childPid === null || !groupAlive(childPid)) {
+        finish(terminalStatusName(), code, signal);
+        return;
+      }
+      if (groupPoll === undefined) {
+        const pgid = childPid;
+        // Deliberately ref'd: with the leader gone this poll is the only thing
+        // keeping the supervisor alive to observe the group emptying.
+        groupPoll = setInterval(() => {
+          if (!groupAlive(pgid)) finish(terminalStatusName(), leaderCode, leaderSignal);
+        }, 50);
+      }
     });
     child.on("error", (error: Error) => {
       finish("failed", null, null, error.message);
     });
     // The child holds its own duplicate of the descriptor; drop the
     // supervisor's copy immediately so nothing leaks onto this fd later. If
-    // spawn itself threw, finish() closes logFd as the safety net.
+    // spawn itself threw, the catch below closes logFd.
     closeSync(logFdValue);
     logFd = undefined;
 
@@ -655,7 +813,26 @@ export async function runDetachedSupervisor(args: string[]): Promise<DetachedSta
       logPath,
     });
   } catch (error) {
-    finish("failed", null, null, error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    // Close the log descriptor this setup opened, if it survived this far.
+    if (logFd !== undefined) {
+      try {
+        closeSync(logFd);
+      } catch {
+        // Best effort: the fd is already dead or was handed to the child.
+      }
+      logFd = undefined;
+    }
+    if (childPid !== null && !childExited) {
+      // The target is already running: never report failure while leaving it
+      // orphaned. Terminate its whole group first; the child exit path then
+      // writes the failed terminal status once the group is really gone.
+      setupFailed = true;
+      setupError = message;
+      terminateChildGroup();
+    } else {
+      finish("failed", null, null, message);
+    }
   }
 
   return done;

@@ -57,12 +57,31 @@ const TEST_RUNNER_RE =
  */
 const PYTHON_EXE_RE = /^python(?:\d+(?:\.\d+)*)?$/i;
 
-function isPythonUnittestInvocation(args: string): boolean {
-  const tokens = args.trim().split(/\s+/);
-  if (tokens.length === 0 || tokens[0] === "") return false;
-  if (!PYTHON_EXE_RE.test(baseName(tokens[0]).toLowerCase())) return false;
-  for (let index = 1; index < tokens.length; index += 1) {
-    const token = tokens[index];
+/**
+ * Split a NUL-delimited argv capture into exact tokens. Linux exposes a
+ * process's real argv boundaries at `/proc/<pid>/cmdline`, where every argument
+ * is terminated by `\0` (including the last one), so trailing empty segments
+ * are dropped; interior empty strings are real empty arguments and stay.
+ */
+export function parseProcCmdline(raw: string): string[] {
+  const parts = raw.split("\0");
+  while (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+  return parts;
+}
+
+/**
+ * Classify an already-split argv as a Python unittest run. Boundary-preserved
+ * tokens mean an executable path with spaces (`/Applications/My Python/Python`)
+ * or a spaced `-W <value>` stays whole, which the whitespace split of a `ps`
+ * line cannot guarantee.
+ */
+export function isPythonUnittestArgv(argv: readonly string[]): boolean {
+  const exe = argv[0];
+  if (exe === undefined || exe.length === 0) return false;
+  if (!PYTHON_EXE_RE.test(baseName(exe).toLowerCase())) return false;
+  for (let index = 1; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === undefined) continue;
     if (token === "--") return false;
     if (token === "--check-hash-based-pycs") {
       index += 1;
@@ -81,7 +100,7 @@ function isPythonUnittestInvocation(args: string): boolean {
       }
       if (flag === "m") {
         const rest = token.slice(char + 1);
-        return rest.length > 0 ? rest === "unittest" : tokens[index + 1] === "unittest";
+        return rest.length > 0 ? rest === "unittest" : argv[index + 1] === "unittest";
       }
       // Other short flags (-u, -O, -B, -E, -s, -I, -b, -d, -i, -v) are boolean.
     }
@@ -89,9 +108,44 @@ function isPythonUnittestInvocation(args: string): boolean {
   return false;
 }
 
-/** True when a ps argv line is a live test-suite run that must hold the suite slot. */
-export function isTestSuiteInvocation(args: string): boolean {
-  return TEST_RUNNER_RE.test(args) || isPythonUnittestInvocation(args);
+/**
+ * True when a boundary-preserved argv is a live test-suite run: a Python
+ * unittest invocation, or any of the historical runners (vitest, jest, pytest,
+ * `npm test`, …) matched over the joined argv.
+ */
+export function isTestSuiteArgv(argv: readonly string[]): boolean {
+  return isPythonUnittestArgv(argv) || TEST_RUNNER_RE.test(argv.join(" "));
+}
+
+/**
+ * Classify `ps` args against the Python unittest rule. `ps` gives one flat
+ * argument string, so a spaced executable path can only be recovered when the
+ * caller also supplies the process `comm` (the executable path `ps` reports):
+ * when `args` starts with `comm` on a word boundary, `comm` is peeled off as
+ * `argv[0]` and only the tail is tokenized. Without `comm` the historical
+ * whitespace split applies.
+ */
+export function isPythonUnittestInvocation(args: string, comm?: string): boolean {
+  if (comm !== undefined && comm.length > 0 && args.startsWith(comm)) {
+    const rest = args.slice(comm.length);
+    if (rest.length === 0) return isPythonUnittestArgv([comm]);
+    if (/^\s/.test(rest)) {
+      const tail = rest.trim();
+      return isPythonUnittestArgv(tail.length > 0 ? [comm, ...tail.split(/\s+/)] : [comm]);
+    }
+  }
+  const tokens = args.trim().split(/\s+/);
+  if (tokens.length === 0 || tokens[0] === "") return false;
+  return isPythonUnittestArgv(tokens);
+}
+
+/**
+ * True when a ps argv line is a live test-suite run that must hold the suite
+ * slot. Pass the process `comm` when it is known so spaced executable paths are
+ * classified exactly.
+ */
+export function isTestSuiteInvocation(args: string, comm?: string): boolean {
+  return TEST_RUNNER_RE.test(args) || isPythonUnittestInvocation(args, comm);
 }
 
 async function runText(file: string, args: string[], mergeStderr = false): Promise<string | null> {
@@ -515,15 +569,62 @@ export function countWorkerRoots(
   return readFleet(commSnapshot, argvSnapshot, excludePids).agents;
 }
 
-function suiteSlotFree(argvSnapshot: string | null): boolean | null {
+/** Read a process's exact argv from Linux `/proc/<pid>/cmdline`, or null. */
+function defaultReadProcCmdline(pid: number): string | null {
+  return readProc(`/proc/${pid}/cmdline`);
+}
+
+/**
+ * Injectable seams for `suiteSlotFree`, so both platforms are testable on one
+ * host: `live` marks a reading taken on this machine right now (as opposed to a
+ * replayed `ps` capture), `platform` overrides `process.platform`, and
+ * `readProcCmdline` stands in for `/proc/<pid>/cmdline`.
+ */
+export type SuiteSlotDeps = {
+  live?: boolean;
+  platform?: NodeJS.Platform;
+  readProcCmdline?: (pid: number) => string | null;
+};
+
+/**
+ * Whether the suite slot is free.
+ *
+ * On Linux the live machine is read through `/proc/<pid>/cmdline`, the only
+ * source with exact argv boundaries; a process that already exited (null
+ * cmdline) falls back to its `ps` line. macOS has no `/proc`, so its `ps` argv
+ * line is classified with the process `comm` peeled off as `argv[0]`, which
+ * recovers spaced executable paths such as a Homebrew `Python.app` install. A
+ * replayed capture (`live: false`) never consults this host's `/proc`.
+ */
+export function suiteSlotFree(
+  argvSnapshot: string | null,
+  commSnapshot: string | null = null,
+  deps: SuiteSlotDeps = {},
+): boolean | null {
   const override = process.env["USAGE_AXI_SUITE_BUSY"];
   if (override === "1") return false;
   if (override === "0") return true;
   if (!argvSnapshot) return null;
+  const platform = deps.platform ?? process.platform;
+  const readProcCmdline = deps.readProcCmdline;
+  const useProc = platform === "linux" && (deps.live === true || readProcCmdline !== undefined);
+  const commByPid = new Map<number, string>();
+  for (const line of (commSnapshot ?? "").split("\n")) {
+    const parsed = parsePs(line);
+    if (parsed) commByPid.set(parsed.pid, parsed.comm);
+  }
   for (const line of argvSnapshot.split("\n")) {
     const parsed = argvFrom(line);
     if (!parsed || parsed.pid === process.pid) continue;
-    if (isTestSuiteInvocation(parsed.args)) return false;
+    if (useProc) {
+      const raw = (readProcCmdline ?? defaultReadProcCmdline)(parsed.pid);
+      if (raw !== null) {
+        const argv = parseProcCmdline(raw);
+        if (argv.length > 0 && isTestSuiteArgv(argv)) return false;
+        continue;
+      }
+    }
+    if (isTestSuiteInvocation(parsed.args, commByPid.get(parsed.pid))) return false;
   }
   return true;
 }
@@ -741,7 +842,7 @@ export async function measureMachine(): Promise<MachineCapacity> {
     agentCeiling: agentCeiling(),
     loadPerCore,
     memoryFreePct: freePct,
-    suiteSlotFree: suiteSlotFree(argvSnapshot),
+    suiteSlotFree: suiteSlotFree(argvSnapshot, commSnapshot, { live }),
     llamaParallel: llama.llamaParallel,
     llamaSlotsTotal: llama.llamaSlotsTotal,
     llamaSlotsBusy: llama.llamaSlotsBusy,

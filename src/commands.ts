@@ -64,7 +64,7 @@ export async function doctorCommand(args: string[], context: Context | undefined
  */
 export async function runDetachedLauncherCommand(args: string[], _context: Context | undefined): Promise<string> {
   const options = parseDetachedArgs(args);
-  const stateDir = launchDetachedRun(options);
+  const stateDir = await launchDetachedRun(options);
   if (options.json) {
     return `${JSON.stringify({
       stateDir,

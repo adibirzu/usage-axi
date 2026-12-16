@@ -109,8 +109,14 @@ argv, so it defaults to
 real, caller-owned directory — never a symlink — and is forced to mode `0700`;
 `run.log`, `status.json`, `lock` and `wake.sentinel` are opened with `O_NOFOLLOW` at mode
 `0600`, so a pre-planted symlink can neither redirect a write nor widen permissions, and a
-held slot fails the second launcher instead of racing it. `--timeout-seconds` is capped at
-`2147483` (Node's 32-bit `setTimeout` ceiling).
+held slot fails the second launcher instead of racing it. A reused `--state-dir` is cleared
+of the previous run's `cancel`, `wake.sentinel` and `status.json` under the lock before the
+new run starts, so a stale cancel cannot kill it and a stale terminal status can never be
+read as its own; a directory in any of those names is a validation error. The lock stays
+held until the whole child process group is gone, so a background grandchild that traps
+`SIGTERM` keeps the slot until the escalated `SIGKILL` reaps it, and `run.log` must be a
+regular file — a FIFO fails the run before any target is spawned. `--timeout-seconds` is
+capped at `2147483` (Node's 32-bit `setTimeout` ceiling).
 
 ### Environment
 
