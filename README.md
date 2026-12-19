@@ -78,10 +78,53 @@ usage-axi machine                           # agents, ceiling, load/core, memory
 usage-axi sources                           # which adapter served which provider
 usage-axi doctor                            # source availability and contract health
 usage-axi update [--check]                  # self-update
+usage-axi run-detached -- <command>         # detached long-command wrapper (see below)
 ```
 
 Flags: `--provider <list>`, `--json`, `--full`, `--force`, `--help`, `-v/--version`.
 Exit codes: `0` success, `1` no provider returned data, `2` usage error.
+
+### Detached long-command wrapper
+
+`usage-axi run-detached [--state-dir DIR] [--timeout-seconds N] [--wake-command CMD] [--json] -- <command> [args...]`
+launches a long command in its own session and process group and returns immediately, so
+an OpenCode parent process-group `SIGTERM` cleanup cannot kill it. Flags are only recognized
+before `--` and before the first positional command token; everything after belongs to the
+wrapped target verbatim (target `--help`, `-v` and subcommand names are never intercepted).
+A supervisor in the new
+session forces unbuffered output (`PYTHONUNBUFFERED=1`, plus `-u` for direct Python
+invocations), keeps a flush-safe `run.log`, enforces `--timeout-seconds`, and writes an
+atomic `status.json` (`running`, `exited`, `timed_out`, `cancelled`, `failed` with pid,
+pgid, exit code, signal, timings, command and log path). Cancel by creating a `cancel`
+file inside the state dir; the child process group is terminated (escalating to SIGKILL
+after 2s for children that trap SIGTERM) and the lock is released on every exit path. A
+second run against a held state dir fails fast instead of clobbering the live run.
+`--wake-command CMD` runs at most once on terminal state through an
+atomic sentinel — the local stand-in for OpenCode's missing `state: done` background wake
+(Firstmate item:330, upstream `anomalyco/opencode#62185`); usage-axi never modifies
+OpenCode itself. `--json` emits a machine-readable launcher receipt (`stateDir`,
+`statusPath`, `logPath`, `cancelPath`, `command`). The state dir may contain the command
+argv, so it defaults to
+`~/.local/state/usage-axi/detached/` with mode `0700`. An explicit `--state-dir` must be a
+real, caller-owned directory — never a symlink — and is forced to mode `0700`;
+`run.log`, `status.json`, `lock` and `wake.sentinel` are opened with `O_NOFOLLOW` at mode
+`0600`, so a pre-planted symlink can neither redirect a write nor widen permissions, and a
+held slot fails the second launcher instead of racing it. A reused `--state-dir` is cleared
+of the previous run's `cancel`, `wake.sentinel` and `status.json` under the lock before the
+new run starts, so a stale cancel cannot kill it and a stale terminal status can never be
+read as its own; a directory in any of those names is a validation error. The lock stays
+held while members remain in the child process group, so a background grandchild that traps
+`SIGTERM` — and any in-group work still running after the leader exits — keeps the slot until
+the group empties or the escalated `SIGKILL` reaps it. Children that leave the group with
+`setsid` are outside it and are not tracked. After the escalated `SIGKILL`, if the group still
+fails to clear before the supervisor's 2-second post-`SIGKILL` safety timer expires (an
+unreaped zombie or an uninterruptible task, for example), the supervisor releases the lock when
+that timer fires without confirming every group member was reaped, so a missing lock does not by
+itself guarantee that no group member survives. A run whose terminal `status.json` cannot be
+published preserves the child's real status and exit code, still releases the lock, and exits
+`1` with a `failed to write status.json` diagnostic on stderr. `run.log` must be a regular file
+— a FIFO fails the run before any target is spawned. `--timeout-seconds` is capped at `2147483`
+(Node's 32-bit `setTimeout` ceiling).
 
 ### Environment
 
