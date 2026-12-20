@@ -25,28 +25,72 @@ function parseIpv4(host: string): [number, number, number, number] | null {
   return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
 }
 
-function classifyHostname(rawHost: string): NetworkClass {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host) return "invalid";
-  if (host === "localhost" || host === "::1") return "loopback";
-  if (host.endsWith(".ts.net")) return "tailscale";
-  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) {
-    return "local_name";
+function normalizeHost(rawHost: string): string {
+  return rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+export function isMetadataHostname(rawHost: string): boolean {
+  const host = normalizeHost(rawHost);
+  if (!host) return false;
+  if (
+    host === "metadata" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    host.startsWith("metadata.") ||
+    host.includes(".metadata.") ||
+    host === "instance-data" ||
+    host.startsWith("instance-data.")
+  ) {
+    return true;
   }
+  return false;
+}
+
+export function isIpLiteral(rawHost: string): boolean {
+  const host = normalizeHost(rawHost);
+  return parseIpv4(host) !== null || host.includes(":");
+}
+
+export function isPrivateIpAddress(rawIp: string): boolean {
+  const ip = normalizeHost(rawIp);
+  if (!ip) return false;
+  if (ip === "::1") return true;
+  if (ip.includes(":")) {
+    // Allow IPv6 ULA (fc00::/7) only; reject link-local (fe80::/10), mapped, and public.
+    return /^f[cd][0-9a-f]{2}:/i.test(ip);
+  }
+  const octets = parseIpv4(ip);
+  if (!octets) return false;
+  const [a, b] = octets;
+  if (a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function classifyHostname(rawHost: string): NetworkClass {
+  const host = normalizeHost(rawHost);
+  if (!host) return "invalid";
+  if (isMetadataHostname(host)) return "public";
+  if (host === "localhost" || host === "::1") return "loopback";
   if (host.includes(":")) {
-    if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) {
-      return "private";
-    }
-    return "public";
+    return /^f[cd][0-9a-f]{2}:/i.test(host) ? "private" : "public";
   }
   const ip = parseIpv4(host);
-  if (!ip) return "public";
-  const [a, b] = ip;
-  if (a === 127) return "loopback";
-  if (a === 100 && b >= 64 && b <= 127) return "tailscale";
-  if (a === 10) return "private";
-  if (a === 172 && b >= 16 && b <= 31) return "private";
-  if (a === 192 && b === 168) return "private";
+  if (ip) {
+    const [a, b] = ip;
+    if (a === 127) return "loopback";
+    if (a === 100 && b >= 64 && b <= 127) return "tailscale";
+    if (a === 10) return "private";
+    if (a === 172 && b >= 16 && b <= 31) return "private";
+    if (a === 192 && b === 168) return "private";
+    return "public";
+  }
+  if (host.endsWith(".ts.net")) return "tailscale";
+  if (host.endsWith(".local") || host.endsWith(".lan")) return "local_name";
   return "public";
 }
 

@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { classifyEndpoint } from "../../src/lib/endpoint.js";
 import { parseJsonc, stripJsonc } from "../../src/lib/jsonc.js";
 import {
   DEFAULT_LOCAL_PROBE_TIMEOUT_MS,
@@ -71,6 +72,41 @@ describe("JSONC parser", () => {
   it("fails softly on an unterminated block comment", () => {
     const parsed = parseJsonc('{"a": 1} /* unterminated');
     expect(parsed.ok).toBe(false);
+  });
+
+  it("replaces comments with whitespace so tokens never concatenate", () => {
+    expect(parseJsonc('{ "n": 1/*c*/2 }').ok).toBe(false);
+    expect(parseJsonc('{ "a": 1 /* comment */ , "b": 2 // line\n}')).toEqual({
+      ok: true,
+      value: { a: 1, b: 2 },
+    });
+  });
+});
+
+describe("endpoint classification and metadata rejection", () => {
+  it("rejects cloud metadata endpoints, generic .internal names, and link-local addresses", () => {
+    const rejected = [
+      "http://metadata.google.internal/computeMetadata/v1",
+      "http://metadata.goog/computeMetadata/v1",
+      "http://foo.metadata.local/v1",
+      "http://api.metadata.example/v1",
+      "http://service.internal:4000/v1",
+      "http://169.254.169.254/latest/meta-data",
+      "http://[fe80::1]:4000/v1",
+    ];
+    for (const url of rejected) {
+      expect(classifyEndpoint(url).isPrivate, url).toBe(false);
+    }
+    expect(classifyEndpoint("http://100.91.62.28:4000/v1")).toMatchObject({
+      isPrivate: true,
+      networkClass: "tailscale",
+    });
+    for (const url of ["http://127.0.0.1:4000/v1", "http://localhost:4000/v1", "http://[::1]:4000/v1"]) {
+      expect(classifyEndpoint(url), url).toMatchObject({
+        isPrivate: true,
+        networkClass: "loopback",
+      });
+    }
   });
 });
 
@@ -342,6 +378,92 @@ describe("opencode-local self-discovery", () => {
       process.env["USAGE_AXI_OPENCODE_CONFIG"] = join(dir, "missing.jsonc");
       const load = await loadOpencodeLocal();
       expect(load.ok).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("never probes metadata, generic .internal, or link-local endpoints while still probing tailscale and loopback", async () => {
+    const { dir, cleanup } = tempDir("usage-axi-oc-ssrf-");
+    try {
+      const configPath = join(dir, "opencode-ssrf.jsonc");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          provider: {
+            gcp: { options: { baseURL: "http://metadata.google.internal/computeMetadata/v1" }, models: { m1: {} } },
+            internal: { options: { baseURL: "http://service.internal:4000/v1" }, models: { m2: {} } },
+            linkLocal4: { options: { baseURL: "http://169.254.169.254/v1" }, models: { m3: {} } },
+            linkLocal6: { options: { baseURL: "http://[fe80::1]:4000/v1" }, models: { m4: {} } },
+            adi4: { options: { baseURL: "http://100.91.62.28:4000/v1" }, models: { cyberfrost: {} } },
+            local: { options: { baseURL: "http://127.0.0.1:4000/v1" }, models: { qwen4: {} } },
+          },
+        }),
+      );
+      const seenUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrls.push(url);
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      process.env["USAGE_AXI_OPENCODE_CONFIG"] = configPath;
+      process.env["USAGE_AXI_LOCAL_PROBE"] = "1";
+      const load = await loadOpencodeLocal({ fetch: mockFetch });
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+      expect(seenUrls.sort()).toEqual([
+        "http://100.91.62.28:4000/v1/models",
+        "http://127.0.0.1:4000/v1/models",
+      ]);
+      expect(load.discovery.endpoints.map((e) => e.baseUrl).sort()).toEqual([
+        "http://100.91.62.28:4000/v1",
+        "http://127.0.0.1:4000/v1",
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses to probe suffix hosts whose DNS answer is not private or tailscale", async () => {
+    const { dir, cleanup } = tempDir("usage-axi-oc-dns-");
+    try {
+      const configPath = join(dir, "opencode-dns.jsonc");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          provider: {
+            evil: { options: { baseURL: "http://evil.ts.net:4000/v1" }, models: { bad: {} } },
+            good: { options: { baseURL: "http://adi4.ts.net:4000/v1" }, models: { cyberfrost: {} } },
+          },
+        }),
+      );
+      const seenUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrls.push(url);
+        return new Response(JSON.stringify({ data: [{ id: "cyberfrost" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      const mockLookup = async (hostname: string): Promise<string[]> => {
+        if (hostname === "evil.ts.net") return ["169.254.169.254"];
+        if (hostname === "adi4.ts.net") return ["100.91.62.28"];
+        return ["93.184.216.34"];
+      };
+      process.env["USAGE_AXI_OPENCODE_CONFIG"] = configPath;
+      process.env["USAGE_AXI_LOCAL_PROBE"] = "1";
+      const load = await loadOpencodeLocal({ fetch: mockFetch, lookup: mockLookup });
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+      expect(seenUrls).toEqual(["http://adi4.ts.net:4000/v1/models"]);
+      const evil = load.discovery.endpoints.find((e) => e.baseUrl === "http://evil.ts.net:4000/v1");
+      const good = load.discovery.endpoints.find((e) => e.baseUrl === "http://adi4.ts.net:4000/v1");
+      expect(evil?.probe.status).toBe("unreachable");
+      expect(good?.probe.status).toBe("reachable");
     } finally {
       cleanup();
     }

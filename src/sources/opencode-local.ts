@@ -1,9 +1,12 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   classifyEndpoint,
   detectAdiEndpointDrift,
+  isIpLiteral,
+  isPrivateIpAddress,
   modelsProbeUrl,
 } from "../lib/endpoint.js";
 import { collapseHome, readTextFile } from "../lib/fs.js";
@@ -126,14 +129,58 @@ function parseModelList(payload: unknown): string[] {
   return [...new Set(ids)].sort();
 }
 
+export type HostLookup = (hostname: string) => Promise<string[]>;
+
+async function defaultHostLookup(hostname: string): Promise<string[]> {
+  const entries = await dnsLookup(hostname, { all: true });
+  return entries.map((entry) => entry.address);
+}
+
+async function resolvePrivateHost(
+  hostname: string,
+  lookupImpl: HostLookup,
+  timeoutMs: number,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || isIpLiteral(host)) {
+    return { ok: true };
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const addresses = await Promise.race([
+      lookupImpl(host),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("dns timeout")), timeoutMs);
+      }),
+    ]);
+    if (!addresses.length || !addresses.every((addr) => isPrivateIpAddress(addr))) {
+      return { ok: false, error: "host resolved to non-private address" };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "host resolution failed" };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function probeModelsEndpoint(
   sanitizedBaseUrl: string,
   fetchImpl: typeof fetch,
+  lookupImpl: HostLookup,
   timeoutMs: number,
 ): Promise<LocalEndpointProbe> {
   if (isProbeDisabled()) return { status: "skipped" };
 
   const probeUrl = modelsProbeUrl(sanitizedBaseUrl);
+  const recheck = classifyEndpoint(probeUrl.toString());
+  if (!recheck.isPrivate || !recheck.host) {
+    return { status: "unreachable", error: "endpoint rejected" };
+  }
+  const resolved = await resolvePrivateHost(recheck.host, lookupImpl, timeoutMs);
+  if (!resolved.ok) {
+    return { status: "unreachable", error: resolved.error };
+  }
   const started = Date.now();
   try {
     const response = await fetchImpl(probeUrl, {
@@ -168,7 +215,7 @@ async function probeModelsEndpoint(
 }
 
 export async function loadOpencodeLocal(
-  options: { fetch?: typeof fetch } = {},
+  options: { fetch?: typeof fetch; lookup?: HostLookup } = {},
 ): Promise<OpencodeLocalLoad> {
   const configPath = resolveConfigPath();
   const displayPath = collapseHome(configPath);
@@ -223,11 +270,12 @@ export async function loadOpencodeLocal(
   }
 
   const fetchImpl = options.fetch ?? globalThis.fetch;
+  const lookupImpl = options.lookup ?? defaultHostLookup;
   const timeoutMs = resolveLocalProbeTimeoutMs();
 
   const endpoints: LocalEndpointDiscovery[] = await Promise.all(
     [...groups.values()].map(async (group) => {
-      const probe = await probeModelsEndpoint(group.baseUrl, fetchImpl, timeoutMs);
+      const probe = await probeModelsEndpoint(group.baseUrl, fetchImpl, lookupImpl, timeoutMs);
       const configuredModels = [...group.configuredModels].sort();
       const discoveredModels = probe.discoveredModels ?? [];
       const recognizedModels = recognizeCanonicalModels(configuredModels, discoveredModels);

@@ -34,6 +34,7 @@ export function stripJsonc(input: string): string {
     }
 
     if (ch === "/" && next === "/") {
+      withoutComments += " ";
       index += 2;
       while (index < input.length && input[index] !== "\n") {
         index += 1;
@@ -42,6 +43,7 @@ export function stripJsonc(input: string): string {
     }
 
     if (ch === "/" && next === "*") {
+      let replacement = " ";
       index += 2;
       let closed = false;
       while (index < input.length) {
@@ -50,11 +52,13 @@ export function stripJsonc(input: string): string {
           index += 2;
           break;
         }
+        if (input[index] === "\n") replacement += "\n";
         index += 1;
       }
       if (!closed) {
         throw new SyntaxError("unterminated block comment");
       }
+      withoutComments += replacement;
       continue;
     }
 

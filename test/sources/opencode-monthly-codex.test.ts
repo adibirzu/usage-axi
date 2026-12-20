@@ -219,6 +219,58 @@ describe("OpenUsage v2 normalization & privacy", () => {
       cleanup();
     }
   });
+
+  it("strips email addresses from plan and state.error", async () => {
+    const { dir, cleanup } = tempDir("usage-axi-ou-plan-err-");
+    try {
+      const payload = {
+        schema: "openusage.limits.v2",
+        generatedAt: STAMP,
+        providers: {
+          "codex@deadbeef": {
+            displayName: "ChatGPT",
+            plan: "owner@example.invalid",
+            fetchedAt: STAMP,
+            stale: false,
+            error: "auth failed for owner@example.invalid",
+            resources: {},
+          },
+          "claude@cafebabe": {
+            displayName: "Claude",
+            plan: "Ultra · owner@example.invalid",
+            fetchedAt: STAMP,
+            stale: false,
+            error: "429 rate limit reached for owner@example.invalid",
+            resources: {},
+          },
+        },
+      };
+      process.env["USAGE_AXI_OPENUSAGE_JSON"] = writeJson(dir, "openusage-plan-err.json", payload);
+      const load = await loadOpenUsage(false);
+      expect(load.ok).toBe(true);
+      if (!load.ok) return;
+
+      const codex = load.providers.find((p) => p.provider === "codex");
+      expect(codex?.label).toBe("ChatGPT");
+      expect(codex?.state.status).toBe("error");
+      expect(codex?.plan).toBeUndefined();
+      expect(codex?.state.error).toBeTruthy();
+      expect(codex?.state.error).not.toContain("@");
+
+      const claude = load.providers.find((p) => p.provider === "claude");
+      expect(claude?.plan).toBe("Ultra");
+      expect(claude?.state.error).toContain("429 rate limit reached");
+      expect(claude?.state.error).not.toContain("@");
+
+      const serialized = JSON.stringify(load.providers);
+      expect(serialized).not.toContain("owner@example.invalid");
+      expect(serialized).not.toContain("@");
+      expect(serialized).not.toContain("deadbeef");
+      expect(serialized).not.toContain("cafebabe");
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe("OpenUsage-first codex alignment", () => {

@@ -70,8 +70,9 @@ retain the invocation count and show `unmeasured`.
 
 usage-axi is data only. It reports routing evidence and declarative fallback policy but never
 selects or switches a route, recommends, proxies, logs in, refreshes credentials, or writes
-anything but its own cache. It never prints or stores credentials or account
-identity: only percentages, window bounds, reset times, and pool model ids.
+anything but its own cache. It never prints or stores credentials, API keys, auth headers,
+tokens, or account identity: only percentages, window bounds, reset times, pool model ids, and
+strictly allowlisted non-secret endpoint metadata leave the tool.
 
 ## Install
 

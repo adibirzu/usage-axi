@@ -121,6 +121,27 @@ function sanitizeOpenUsageLabel(displayName: string | undefined, provider: strin
   return trimmed;
 }
 
+function sanitizeOpenUsagePlan(plan: string | undefined): string | undefined {
+  if (typeof plan !== "string") return undefined;
+  const trimmed = plan.split(/\s*[·|]\s*/)[0]?.trim() ?? "";
+  if (!trimmed || trimmed.includes("@")) return undefined;
+  return trimmed;
+}
+
+function sanitizeOpenUsageError(error: string | undefined): string | undefined {
+  if (typeof error !== "string") return undefined;
+  const trimmed = error.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed
+    .replace(/\S+@\S+/g, "")
+    .replace(/\s+\b(?:for|by|on|to|of|at)\s*(?=[.,;:!?)]|$)/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([.,;:!?])/g, "$1")
+    .trim();
+  if (!stripped || stripped.includes("@")) return "provider error";
+  return stripped;
+}
+
 function hasUsablePercentWindow(provider: ProviderQuota): boolean {
   return provider.windows.some(
     (window) => typeof window.percentRemaining === "number" && Number.isFinite(window.percentRemaining),
@@ -276,11 +297,13 @@ export async function loadOpenUsage(force: boolean): Promise<OpenUsageLoad> {
     // cache flag additively as `cacheStale`, which the selector ignores.
     const cacheStale = rawProvider.stale === true;
     const status: ProviderQuota["state"]["status"] = rawProvider.error ? "error" : "fresh";
+    const plan = sanitizeOpenUsagePlan(rawProvider.plan);
+    const error = sanitizeOpenUsageError(rawProvider.error);
     const candidate: ProviderQuota = {
       provider,
       label: sanitizeOpenUsageLabel(rawProvider.displayName, provider),
       source: "openusage",
-      ...(rawProvider.plan ? { plan: rawProvider.plan } : {}),
+      ...(plan ? { plan } : {}),
       windows,
       quotaSemantics: synthesizeSemantics(provider, windows),
       state: {
@@ -288,7 +311,7 @@ export async function loadOpenUsage(force: boolean): Promise<OpenUsageLoad> {
         stale: false,
         ...(cacheStale ? { cacheStale: true } : {}),
         ...(rawProvider.fetchedAt ? { refreshedAt: rawProvider.fetchedAt } : {}),
-        ...(rawProvider.error ? { error: rawProvider.error } : {}),
+        ...(error ? { error } : {}),
         sourcesTried: ["openusage"],
       },
     };
