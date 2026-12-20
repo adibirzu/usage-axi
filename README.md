@@ -8,14 +8,35 @@ agent-ergonomic CLIs - see [axi.md](https://axi.md/).
 
 - **OpenUsage is primary.** It reads the [`openusage`](https://github.com/robinebers/openusage)
   CLI (honouring its five-minute cache; `--force` bypasses it) and maps every resource to a
-  quota-axi window id. The shared cache is tried first, so a fresh cache is instant; a stale-cache
-  refresh gets a 180s ceiling (`USAGE_AXI_OPENUSAGE_TIMEOUT_MS` overrides). A failed source is
-  surfaced in the additive `sources[]` instead of being swallowed into a thinner document.
+  quota-axi window id. OpenUsage v2 `<provider>@<hash>` keys are normalized to canonical provider
+  ids and emails are stripped from display labels before merge. The shared cache is tried first,
+  so a fresh cache is instant; a stale-cache refresh gets a 180s ceiling
+  (`USAGE_AXI_OPENUSAGE_TIMEOUT_MS` overrides). A failed source is surfaced in the additive
+  `sources[]` instead of being swallowed into a thinner document.
 - **quota-axi is secondary.** It fills providers OpenUsage lacks and never overrides an
-  OpenUsage window, so a live Cursor Auto reading is never hidden by quota-axi's API `0%`. A
-  provider OpenUsage reports with zero windows (an empty or failed refresh) is treated as
-  lacking and filled from quota-axi.
+  OpenUsage window, so a live Cursor Auto or OpenUsage-first `codex` reading is never hidden by
+  quota-axi's API `0%` or error state. A provider OpenUsage reports with zero usable windows (an
+  empty or failed refresh) is treated as lacking and filled from quota-axi. For `opencode-go`,
+  the `monthly` window is surfaced distinctly alongside `rolling`/`session` and `weekly` and
+  always bounds `effectiveAvailability`, so an exhausted monthly budget (`0%`) is never mistaken
+  for available headroom.
 - **opencode-catalog** splits `opencode models` into the `opencode-go` and `opencode` pools.
+- **opencode-local** safely parses `~/.config/opencode/opencode.jsonc` (fallback
+  `opencode.json`), discovers private/local/Tailscale endpoints only (ignoring public APIs and
+  disabled models), explicitly recognizes local DeepSeek/LiteLLM models
+  (`deepseek/DeepSeek-V4.1-Flash-1214`, `litellm/cyberfrost`, `litellm/qwen4`), and runs an
+  optional bounded (`<= 2s`, fail-soft) unauthenticated `GET /v1/models` probe. HTTP `401`/`403`
+  reports `auth_required` without stalling or sending credentials.
+- **cline** detects the installed `cline` binary (bounded `--version`) and strictly allowlisted
+  non-secret metadata from `~/.cline/` (`cli-config.json` and `litellm-openai-compatible.json`
+  presence plus sanitized `openAiBaseUrl` and `openAiModelId` only), warning in `sources` and
+  `doctor` when legacy `adi1` (`100.85.233.75`) drifts from canonical `adi4` (`100.91.62.28`).
+- **Claude conservation metadata:** when `claude` headroom is at or below
+  `USAGE_AXI_CLAUDE_CONSERVE_THRESHOLD_PCT` (default `30%`) or `claude` is `rate_limited`,
+  usage-axi attaches additive `conservation` (`mode: "advanced_only"`,
+  `scope: "advanced_tasks_only"`) metadata, `routing.conservationPolicies[]` (in `--full`), a
+  TOON `conservation` block, and a `doctor` `claude-conservation` warning without breaking the
+  selector fields.
 - **machine** reports active worker invocations, the configured ceiling, one-minute load per core,
   free memory, suite availability and local inference slots. macOS uses `memory_pressure -Q`
   with a `vm_stat` fallback. Linux uses `MemAvailable`.
@@ -136,6 +157,16 @@ published preserves the child's real status and exit code, still releases the lo
 - `USAGE_AXI_LLAMA_PARALLEL` overrides the `llamaParallel` config value (default `2`).
   For TensorFold, set it to the server's concurrency limit. The probe reports the slot as
   free when `requests_running` is below that limit.
+- `USAGE_AXI_OPENCODE_CONFIG` overrides the OpenCode JSONC config path for `opencode-local`
+  (default `~/.config/opencode/opencode.jsonc`, fallback `opencode.json`).
+- `USAGE_AXI_LOCAL_PROBE` set to `0`, `false`, or `off` skips the unauthenticated
+  `GET /v1/models` health probe for discovered local endpoints.
+- `USAGE_AXI_LOCAL_PROBE_TIMEOUT_MS` overrides the probe timeout in milliseconds (default
+  `1500`, strictly clamped to `2000`).
+- `USAGE_AXI_CLINE_BIN` and `USAGE_AXI_CLINE_HOME` override the `cline` binary path and
+  metadata directory (default `cline` on `PATH` and `~/.cline`).
+- `USAGE_AXI_CLAUDE_CONSERVE_THRESHOLD_PCT` overrides the `claude` `advanced_only`
+  conservation threshold percent (integer `1..100`, default `30`).
 
 ## Output contract
 

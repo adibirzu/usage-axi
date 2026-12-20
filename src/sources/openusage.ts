@@ -59,6 +59,8 @@ const RESOURCE_MAP: Record<string, Record<string, ResourceMap>> = {
     fable: { id: "model:fable", kind: "model", label: "Fable week" },
   },
   codex: {
+    session: { id: "five_hour", kind: "session", label: "session" },
+    fiveHour: { id: "five_hour", kind: "session", label: "session" },
     weekly: { id: "weekly", kind: "weekly", label: "week" },
   },
   copilot: {
@@ -77,6 +79,13 @@ const RESOURCE_MAP: Record<string, Record<string, ResourceMap>> = {
     weekly: { id: "credits", kind: "credits", label: "credits" },
   },
   opencode: {
+    rolling: { id: "rolling", kind: "session", label: "rolling" },
+    session: { id: "session", kind: "session", label: "session" },
+    weekly: { id: "weekly", kind: "weekly", label: "week" },
+    monthly: { id: "monthly", kind: "monthly", label: "month" },
+  },
+  "opencode-go": {
+    rolling: { id: "rolling", kind: "session", label: "rolling" },
     session: { id: "session", kind: "session", label: "session" },
     weekly: { id: "weekly", kind: "weekly", label: "week" },
     monthly: { id: "monthly", kind: "monthly", label: "month" },
@@ -86,6 +95,66 @@ const RESOURCE_MAP: Record<string, Record<string, ResourceMap>> = {
 const PROVIDER_ALIAS: Record<string, string> = {
   antigravity: "agy",
 };
+
+const CANONICAL_LABELS: Record<string, string> = {
+  agy: "Antigravity",
+  claude: "Claude",
+  codex: "Codex",
+  copilot: "Copilot",
+  cursor: "Cursor",
+  grok: "Grok",
+  opencode: "OpenCode",
+  "opencode-go": "OpenCode Go",
+};
+
+function normalizeOpenUsageProviderId(rawId: string): string {
+  const at = rawId.indexOf("@");
+  const base = at >= 0 ? rawId.slice(0, at) : rawId;
+  return PROVIDER_ALIAS[base] ?? base;
+}
+
+function sanitizeOpenUsageLabel(displayName: string | undefined, provider: string): string {
+  const fallback = CANONICAL_LABELS[provider] ?? provider;
+  if (typeof displayName !== "string") return fallback;
+  const trimmed = displayName.split(/\s*[·|]\s*/)[0]?.trim() ?? "";
+  if (!trimmed || trimmed.includes("@")) return fallback;
+  return trimmed;
+}
+
+function hasUsablePercentWindow(provider: ProviderQuota): boolean {
+  return provider.windows.some(
+    (window) => typeof window.percentRemaining === "number" && Number.isFinite(window.percentRemaining),
+  );
+}
+
+function effectiveRemaining(provider: ProviderQuota): number {
+  const values = provider.windows
+    .map((window) => window.percentRemaining)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return values.length ? Math.min(...values) : -1;
+}
+
+function preferOpenUsageProvider(candidate: ProviderQuota, existing: ProviderQuota): boolean {
+  const candFresh = candidate.state.status === "fresh" && !candidate.state.stale;
+  const existFresh = existing.state.status === "fresh" && !existing.state.stale;
+  const candUsable = hasUsablePercentWindow(candidate);
+  const existUsable = hasUsablePercentWindow(existing);
+
+  const candReady = candFresh && candUsable;
+  const existReady = existFresh && existUsable;
+  if (candReady !== existReady) return candReady;
+  if (candUsable !== existUsable) return candUsable;
+
+  const candRem = effectiveRemaining(candidate);
+  const existRem = effectiveRemaining(existing);
+  if (candRem !== existRem) return candRem > existRem;
+
+  const candMs = candidate.state.refreshedAt ? Date.parse(candidate.state.refreshedAt) : Number.NaN;
+  const existMs = existing.state.refreshedAt ? Date.parse(existing.state.refreshedAt) : Number.NaN;
+  if (Number.isFinite(candMs) && Number.isFinite(existMs) && candMs !== existMs) return candMs > existMs;
+  if (Number.isFinite(candMs) && !Number.isFinite(existMs)) return true;
+  return false;
+}
 
 const KIND_BY_NAME: Array<[RegExp, WindowKind]> = [
   [/session|five_hour|5h/i, "session"],
@@ -184,9 +253,9 @@ export async function loadOpenUsage(force: boolean): Promise<OpenUsageLoad> {
     return { ok: false, reason: "openusage payload has no providers" };
   }
 
-  const providers: ProviderQuota[] = [];
+  const byProvider = new Map<string, ProviderQuota>();
   for (const [rawId, rawProvider] of Object.entries(rawProviders)) {
-    const provider = PROVIDER_ALIAS[rawId] ?? rawId;
+    const provider = normalizeOpenUsageProviderId(rawId);
     const windows: QuotaWindow[] = [];
     for (const [resource, data] of Object.entries(rawProvider.resources ?? {})) {
       const map = RESOURCE_MAP[provider]?.[resource];
@@ -207,9 +276,9 @@ export async function loadOpenUsage(force: boolean): Promise<OpenUsageLoad> {
     // cache flag additively as `cacheStale`, which the selector ignores.
     const cacheStale = rawProvider.stale === true;
     const status: ProviderQuota["state"]["status"] = rawProvider.error ? "error" : "fresh";
-    providers.push({
+    const candidate: ProviderQuota = {
       provider,
-      label: rawProvider.displayName ?? provider,
+      label: sanitizeOpenUsageLabel(rawProvider.displayName, provider),
       source: "openusage",
       ...(rawProvider.plan ? { plan: rawProvider.plan } : {}),
       windows,
@@ -222,8 +291,13 @@ export async function loadOpenUsage(force: boolean): Promise<OpenUsageLoad> {
         ...(rawProvider.error ? { error: rawProvider.error } : {}),
         sourcesTried: ["openusage"],
       },
-    });
+    };
+    const existing = byProvider.get(provider);
+    if (!existing || preferOpenUsageProvider(candidate, existing)) {
+      byProvider.set(provider, candidate);
+    }
   }
+  const providers = [...byProvider.values()];
 
   return {
     ok: true,

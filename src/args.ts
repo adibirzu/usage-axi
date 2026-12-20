@@ -17,6 +17,7 @@ const KNOWN_PROVIDERS = new Set([
   "zai",
   "agy",
   "opencode",
+  "opencode-go",
   "mistral",
 ]);
 
@@ -40,7 +41,7 @@ function parseProviders(value: string): string[] {
   const unknown = providers.filter((provider) => !KNOWN_PROVIDERS.has(provider));
   if (unknown.length) {
     throw new AxiError(`unknown provider: ${unknown.join(", ")}`, "VALIDATION_ERROR", [
-      "Supported providers: claude, codex, cursor, copilot, grok, kimi, zai, agy, opencode, mistral",
+      "Supported providers: claude, codex, cursor, copilot, grok, kimi, zai, agy, opencode, opencode-go, mistral",
     ]);
   }
   return providers;

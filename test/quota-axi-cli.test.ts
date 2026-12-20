@@ -52,6 +52,11 @@ async function runQuota(dir: string, binary: string) {
     USAGE_AXI_OPENUSAGE_JSON: missingFixture(),
     USAGE_AXI_OPENCODE_MODELS: missingFixture(),
     USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
+    USAGE_AXI_VIBE_HOME: missingFixture(),
+    USAGE_AXI_OPENCODE_CONFIG: missingFixture(),
+    USAGE_AXI_LOCAL_PROBE: "0",
+    USAGE_AXI_CLINE_BIN: missingFixture(),
+    USAGE_AXI_CLINE_HOME: missingFixture(),
   });
   let output = "";
   await main({ argv: ["--json", "--full"], stdout: { write: (chunk: string) => (output += chunk) } });

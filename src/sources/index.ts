@@ -1,5 +1,5 @@
 import { parseEpochMs, nowIso } from "../lib/time.js";
-import { poolRemaining, usablePercent } from "../semantics.js";
+import { ensureMonthlyBoundsSemantics, poolRemaining, usablePercent } from "../semantics.js";
 import type {
   ProviderQuota,
   QuotaSemantics,
@@ -9,10 +9,13 @@ import type {
 } from "../types.js";
 import { loadOpenUsage } from "./openusage.js";
 import { loadOpencodeCatalog } from "./opencode-catalog.js";
+import { loadOpencodeLocal } from "./opencode-local.js";
+import { loadCline } from "./cline.js";
 import { loadQuotaAxi } from "./quota-axi.js";
 import { loadMistralVibe } from "./mistral-vibe.js";
 import { measureMachine } from "./machine.js";
 import { buildRoutingReport } from "../routing.js";
+import { evaluateClaudeConservation } from "../conservation.js";
 
 export type CollectOptions = {
   force: boolean;
@@ -33,6 +36,16 @@ function referencedWindowIds(semantics: QuotaSemantics): string[] {
   return ids;
 }
 
+function hasUsableWindow(provider: ProviderQuota): boolean {
+  return provider.windows.some((window) => usablePercent(window.percentRemaining));
+}
+
+function usableMonthlyWindow(provider: ProviderQuota | undefined) {
+  return provider?.windows.find(
+    (window) => (window.id === "monthly" || window.kind === "monthly") && usablePercent(window.percentRemaining),
+  );
+}
+
 /**
  * Adopt quota-axi's interpretation of a provider OpenUsage also reports, but
  * only when every window it references exists in the OpenUsage windows. The
@@ -50,9 +63,21 @@ function adoptSemantics(
   const usable = incoming.quotaSemantics.effectiveAvailability.some(
     (availability) => availability.status === "known" && usablePercent(availability.effectivePercentRemaining),
   );
-  if (incoming.quotaSemantics.status !== "unknown" && usable && !dangling) {
-    existing.quotaSemantics = incoming.quotaSemantics;
+  if (incoming.quotaSemantics.status === "unknown" || !usable || dangling) return;
+  if (existing.provider === "opencode" || existing.provider === "opencode-go") {
+    const monthly = usableMonthlyWindow(existing);
+    if (monthly) {
+      const ignoresMonthly = incoming.quotaSemantics.effectiveAvailability.some(
+        (availability) =>
+          availability.scope === "all_models" &&
+          availability.status === "known" &&
+          usablePercent(availability.effectivePercentRemaining) &&
+          availability.effectivePercentRemaining > (monthly.percentRemaining as number),
+      );
+      if (ignoresMonthly) return;
+    }
   }
+  existing.quotaSemantics = incoming.quotaSemantics;
 }
 
 const STATIC_POOLS: Record<string, Array<{ id: string; label: string; windowIds: string[] }>> = {
@@ -83,6 +108,54 @@ function derivePools(provider: ProviderQuota): UsagePool[] | undefined {
   return pools.length ? pools : undefined;
 }
 
+function reconcileOpencodeGoMonthly(
+  merged: Map<string, ProviderQuota>,
+  opencodePools: Array<{ id: string; label: string; models: string[] }> | null,
+): void {
+  const opencode = merged.get("opencode");
+  const opencodeGo = merged.get("opencode-go");
+  const opencodeIsGo = Boolean(opencode && /\bgo\b/i.test(`${opencode.label} ${opencode.plan ?? ""}`));
+
+  if (opencode && opencodeGo && opencodeIsGo) {
+    const openusageMonthly =
+      opencode.source === "openusage" && opencode.state.status === "fresh"
+        ? usableMonthlyWindow(opencode)
+        : undefined;
+    const goMonthly = usableMonthlyWindow(opencodeGo);
+    if (openusageMonthly && (!goMonthly || openusageMonthly.percentRemaining !== goMonthly.percentRemaining)) {
+      const idx = opencodeGo.windows.findIndex((w) => w.id === "monthly" || w.kind === "monthly");
+      const copy = { ...openusageMonthly, id: "monthly", kind: "monthly" as const };
+      if (idx >= 0) opencodeGo.windows[idx] = copy;
+      else opencodeGo.windows.push(copy);
+    } else if (goMonthly && !usableMonthlyWindow(opencode)) {
+      const idx = opencode.windows.findIndex((w) => w.id === "monthly" || w.kind === "monthly");
+      const copy = { ...goMonthly, id: "monthly", kind: "monthly" as const };
+      if (idx >= 0) opencode.windows[idx] = copy;
+      else opencode.windows.push(copy);
+    }
+  }
+
+  if (opencode) ensureMonthlyBoundsSemantics(opencode);
+  if (opencodeGo) ensureMonthlyBoundsSemantics(opencodeGo);
+
+  if (opencodeGo && opencodePools) {
+    const goPool = opencodePools.find((pool) => pool.id === "opencode-go" && pool.models.length > 0);
+    if (goPool) {
+      const windowIds = opencodeGo.windows.map((window) => window.id);
+      const remaining = poolRemaining(opencodeGo.windows, windowIds);
+      opencodeGo.pools = [{
+        id: goPool.id,
+        label: goPool.label,
+        provider: "opencode-go",
+        windowIds,
+        ...(remaining !== undefined ? { percentRemaining: remaining } : {}),
+        models: goPool.models,
+        modelCount: goPool.models.length,
+      }];
+    }
+  }
+}
+
 function mergeProviders(
   openusage: ProviderQuota[],
   quotaAxi: ProviderQuota[],
@@ -98,21 +171,22 @@ function mergeProviders(
       merged.set(provider.provider, { ...provider, windows: [...provider.windows] });
       continue;
     }
-    // OpenUsage is primary wherever it has data, but a provider it reports with
-    // zero windows carries no quota at all (an empty or failed OpenUsage
-    // refresh). Letting that empty row shadow a live quota-axi provider is what
-    // left claude at windows=[] while quota-axi held five_hour/seven_day/
-    // model:fable. Fill the vacant provider from quota-axi instead of dropping
-    // the only usable windows.
-    if (existing.windows.length === 0 && provider.windows.length > 0) {
+    // OpenUsage is primary wherever it has usable quota data, but a provider
+    // it reports with zero usable windows carries no quota at all (an empty or
+    // failed OpenUsage refresh). Fill the vacant provider from quota-axi
+    // instead of dropping the only usable windows.
+    if (!hasUsableWindow(existing) && hasUsableWindow(provider)) {
       existing.windows = [...provider.windows];
       existing.quotaSemantics = provider.quotaSemantics;
       existing.source = provider.source;
+      existing.state = { ...provider.state };
       if (!existing.plan && provider.plan) existing.plan = provider.plan;
       continue;
     }
     adoptSemantics(existing, provider);
   }
+
+  reconcileOpencodeGoMonthly(merged, opencodePools);
 
   const opencode = merged.get("opencode");
   if (opencode && opencodePools) {
@@ -148,10 +222,12 @@ export async function collectUsage(options: CollectOptions): Promise<CollectResu
   // children; taking the ps snapshots first removes the race entirely, and the
   // probe-tree exclusion in `measureMachine` remains as a second guard.
   const machine = await measureMachine();
-  const [openusage, quotaAxi, catalog, mistralVibe] = await Promise.all([
+  const [openusage, quotaAxi, catalog, opencodeLocal, cline, mistralVibe] = await Promise.all([
     loadOpenUsage(options.force),
     loadQuotaAxi(),
     loadOpencodeCatalog(),
+    loadOpencodeLocal(),
+    loadCline(),
     loadMistralVibe(),
   ]);
 
@@ -180,6 +256,33 @@ export async function collectUsage(options: CollectOptions): Promise<CollectResu
         }
       : { source: "opencode-catalog", status: "unavailable", detail: catalog.reason },
   );
+  if (opencodeLocal.ok) {
+    const statuses = opencodeLocal.discovery.endpoints.map((endpoint) => endpoint.probe.status);
+    const probeSummary = [...new Set(statuses)].join(",");
+    const recognized = opencodeLocal.discovery.recognizedModels.join(",") || "none";
+    const drift = opencodeLocal.discovery.driftWarnings.length ? " warn=legacy-adi1-drift" : "";
+    reports.push({
+      source: "opencode-local",
+      status: "available",
+      detail: `endpoints=${opencodeLocal.discovery.endpoints.length} probe=${probeSummary} recognized=${recognized}${drift}`,
+    });
+  } else {
+    reports.push({ source: "opencode-local", status: "unavailable", detail: opencodeLocal.reason });
+  }
+  if (cline.ok) {
+    const versionPart = cline.discovery.version ? `version=${cline.discovery.version}` : cline.discovery.installed ? "installed=true" : "installed=false";
+    const modelPart = cline.discovery.openAiModelId ? ` model=${cline.discovery.openAiModelId}` : "";
+    const driftPart = cline.discovery.endpointDrift
+      ? ` warn=legacy-adi1-drift(${cline.discovery.endpointDrift.legacyHost}->${cline.discovery.endpointDrift.canonicalHost})`
+      : "";
+    reports.push({
+      source: "cline",
+      status: "available",
+      detail: `${versionPart} cliConfig=${cline.discovery.files.cliConfig} litellmConfig=${cline.discovery.files.litellmOpenAiCompatible}${modelPart}${driftPart}`,
+    });
+  } else {
+    reports.push({ source: "cline", status: "unavailable", detail: cline.reason });
+  }
   reports.push(
     mistralVibe.ok
       ? {
@@ -211,17 +314,31 @@ export async function collectUsage(options: CollectOptions): Promise<CollectResu
     providers = providers.filter((provider) => wanted.has(provider.provider));
   }
 
+  for (const provider of providers) {
+    const conservation = evaluateClaudeConservation(provider);
+    if (conservation) provider.conservation = conservation;
+  }
+
   const stamps = [openusage.ok ? openusage.generatedAt : null, quotaAxi.ok ? quotaAxi.generatedAt : null]
     .map((value) => parseEpochMs(value))
     .filter((value): value is number => value !== null);
   const generatedAt =
     stamps.length > 0 ? new Date(Math.max(...stamps)).toISOString() : nowIso();
 
+  const discovery =
+    opencodeLocal.ok || cline.ok
+      ? {
+          ...(opencodeLocal.ok ? { opencodeLocal: opencodeLocal.discovery } : {}),
+          ...(cline.ok ? { cline: cline.discovery } : {}),
+        }
+      : undefined;
+
   const response: UsageResponse = {
     generatedAt,
     schemaVersion: 5,
     providers,
     machine,
+    ...(discovery ? { discovery } : {}),
     routing: buildRoutingReport(providers, catalog),
   };
   return { response, reports };

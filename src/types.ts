@@ -17,6 +17,8 @@ export type SourceId =
   | "openusage"
   | "quota-axi"
   | "opencode-catalog"
+  | "opencode-local"
+  | "cline"
   | "mistral-vibe"
   | "machine";
 
@@ -109,6 +111,21 @@ export type UsagePool = {
   modelCount?: number;
 };
 
+export type ConservationSignal = {
+  mode: "advanced_only";
+  active: true;
+  reason: "low_headroom" | "rate_limited";
+  scope: "advanced_tasks_only";
+  thresholdPercent: number;
+  effectivePercentRemaining?: number;
+  limitingWindowIds?: string[];
+  detail: string;
+};
+
+export type ConservationPolicy = ConservationSignal & {
+  provider: ProviderId;
+};
+
 export type ProviderQuota = {
   provider: ProviderId;
   label: string;
@@ -119,6 +136,7 @@ export type ProviderQuota = {
   quotaSemantics: QuotaSemantics;
   pools?: UsagePool[];
   credits?: QuotaCredits;
+  conservation?: ConservationSignal;
   state: {
     status: ProviderStatus;
     stale: boolean;
@@ -182,12 +200,66 @@ export type MachineCapacity = {
   roots?: AgentRoot[];
 };
 
+export type EndpointDrift = {
+  detected: true;
+  legacyHost: string;
+  canonicalHost: string;
+  warning: string;
+};
+
+export type LocalEndpointProbe = {
+  status: "reachable" | "auth_required" | "unreachable" | "timeout" | "error" | "skipped";
+  httpStatus?: number;
+  latencyMs?: number;
+  discoveredModels?: string[];
+  error?: string;
+};
+
+export type LocalEndpointDiscovery = {
+  baseUrl: string;
+  networkClass: "loopback" | "tailscale" | "private" | "local_name";
+  providers: string[];
+  configuredModels: string[];
+  recognizedModels: string[];
+  probe: LocalEndpointProbe;
+  driftWarning?: string;
+};
+
+export type OpencodeLocalDiscovery = {
+  configPath: string;
+  endpoints: LocalEndpointDiscovery[];
+  configuredModels: string[];
+  recognizedModels: string[];
+  discoveredModels: string[];
+  driftWarnings: string[];
+};
+
+export type ClineDiscovery = {
+  installed: boolean;
+  version?: string;
+  homePath: string;
+  files: {
+    cliConfig: boolean;
+    litellmOpenAiCompatible: boolean;
+  };
+  openAiBaseUrl?: string;
+  openAiModelId?: string;
+  endpointDrift?: EndpointDrift;
+};
+
+export type LocalDiscoveryReport = {
+  opencodeLocal?: OpencodeLocalDiscovery;
+  cline?: ClineDiscovery;
+};
+
 export type UsageResponse = {
   generatedAt: string;
   /** Matches the quota-axi schema the selector already parses. */
   schemaVersion: 5;
   providers: ProviderQuota[];
   machine: MachineCapacity;
+  /** Additive local discovery metadata (zero secrets). */
+  discovery?: LocalDiscoveryReport;
   /** Additive routing data; usage-axi never performs the switch itself. */
   routing?: RoutingReport;
   help?: string[];
@@ -236,6 +308,7 @@ export type FallbackPolicy = {
 export type RoutingReport = {
   routeFamilies: RouteFamily[];
   fallbackPolicies: FallbackPolicy[];
+  conservationPolicies?: ConservationPolicy[];
 };
 
 /** A row in `usage-axi sources`: which adapter served what, and how fresh. */

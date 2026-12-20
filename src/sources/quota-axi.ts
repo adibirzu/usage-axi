@@ -1,7 +1,7 @@
 import { readTextFile } from "../lib/fs.js";
 import { runCapture } from "../lib/process.js";
 import { nowIso } from "../lib/time.js";
-import { synthesizeSemantics } from "../semantics.js";
+import { ensureMonthlyBoundsSemantics, synthesizeSemantics } from "../semantics.js";
 import type {
   EffectiveAvailability,
   ProviderQuota,
@@ -177,7 +177,7 @@ export async function loadQuotaAxi(): Promise<QuotaAxiLoad> {
         }
       : undefined;
     const attempts = normalizeAttempts(raw["attempts"]);
-    providers.push({
+    const entry: ProviderQuota = {
       provider,
       label: stringOr(raw["label"], provider),
       source: "quota-axi",
@@ -195,7 +195,9 @@ export async function loadQuotaAxi(): Promise<QuotaAxiLoad> {
           : {}),
       },
       ...(attempts ? { attempts } : {}),
-    });
+    };
+    ensureMonthlyBoundsSemantics(entry);
+    providers.push(entry);
   }
 
   return {

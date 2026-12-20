@@ -108,8 +108,49 @@ export function renderUsageToon(
     blocks.push(encode({ windows: windowRows(response, full) }));
     const pools = poolRows(response, full);
     if (pools.length) blocks.push(encode({ pools }));
+    const conservation = response.providers
+      .filter((provider) => provider.conservation?.active)
+      .map((provider) => ({
+        provider: provider.provider,
+        mode: provider.conservation!.mode,
+        reason: provider.conservation!.reason,
+        scope: provider.conservation!.scope,
+        effectivePercentRemaining: provider.conservation!.effectivePercentRemaining ?? "unknown",
+        thresholdPercent: provider.conservation!.thresholdPercent,
+        limitingWindows: provider.conservation!.limitingWindowIds?.join(",") ?? "none",
+      }));
+    if (conservation.length) blocks.push(encode({ conservation }));
   }
   blocks.push(encode({ machine: response.machine }));
+  if (response.discovery) {
+    const discoverySummary: Record<string, unknown> = {};
+    if (response.discovery.opencodeLocal) {
+      discoverySummary["opencodeLocal"] = {
+        endpoints: response.discovery.opencodeLocal.endpoints.length,
+        recognizedModels: response.discovery.opencodeLocal.recognizedModels,
+        probes: response.discovery.opencodeLocal.endpoints.map((endpoint) => endpoint.probe.status),
+        ...(response.discovery.opencodeLocal.driftWarnings.length
+          ? { driftWarnings: response.discovery.opencodeLocal.driftWarnings }
+          : {}),
+      };
+    }
+    if (response.discovery.cline) {
+      discoverySummary["cline"] = {
+        installed: response.discovery.cline.installed,
+        ...(response.discovery.cline.version ? { version: response.discovery.cline.version } : {}),
+        ...(response.discovery.cline.openAiBaseUrl
+          ? { openAiBaseUrl: response.discovery.cline.openAiBaseUrl }
+          : {}),
+        ...(response.discovery.cline.openAiModelId
+          ? { openAiModelId: response.discovery.cline.openAiModelId }
+          : {}),
+        ...(response.discovery.cline.endpointDrift
+          ? { driftWarning: response.discovery.cline.endpointDrift.warning }
+          : {}),
+      };
+    }
+    blocks.push(encode({ discovery: discoverySummary }));
+  }
   // A degraded source must be visible even in the default view, never hidden
   // behind a provider set that looks complete.
   if (reports?.some((report) => report.status !== "available")) {
@@ -208,6 +249,7 @@ export function toJsonObject(
     schemaVersion: response.schemaVersion,
     providers,
     machine: response.machine,
+    ...(response.discovery ? { discovery: response.discovery } : {}),
     ...(full && response.routing ? { routing: response.routing } : {}),
     ...(reports ? { sources: reports } : {}),
   };
@@ -222,6 +264,7 @@ function jsonProvider(provider: ProviderQuota, full: boolean): Record<string, un
     windows: provider.windows,
     quotaSemantics: provider.quotaSemantics,
     ...(provider.credits ? { credits: provider.credits } : {}),
+    ...(provider.conservation ? { conservation: provider.conservation } : {}),
     state: provider.state,
   };
   if (provider.pools?.length) {

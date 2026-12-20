@@ -5,13 +5,16 @@ import { VERSION } from "../src/version.js";
 import {
   MACHINE_FIXTURE,
   clearUsageEnv,
+  epochOf,
   fixture,
   loadMachineSnapshot,
   missingFixture,
+  runSelector,
   tempDir,
   writeJson,
 } from "./support/harness.js";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -58,8 +61,12 @@ function selectorsEnv(): Record<string, string> {
     USAGE_AXI_QUOTA_AXI_JSON: fixture("quota-axi-mac-20260913.json"),
     USAGE_AXI_OPENCODE_MODELS: fixture("opencode-models-mac-20260913.txt"),
     USAGE_AXI_MACHINE_JSON: writeJson(dir, "machine.json", MACHINE_FIXTURE),
-    // Keep the vibe metadata source hermetic unless a test sets its own home.
+    // Keep local metadata and network-probe sources hermetic unless a test sets its own fixtures.
     USAGE_AXI_VIBE_HOME: missingFixture(),
+    USAGE_AXI_OPENCODE_CONFIG: missingFixture(),
+    USAGE_AXI_LOCAL_PROBE: "0",
+    USAGE_AXI_CLINE_BIN: missingFixture(),
+    USAGE_AXI_CLINE_HOME: missingFixture(),
   };
 }
 
@@ -162,7 +169,147 @@ describe("machine, sources, doctor", () => {
     Object.assign(process.env, selectorsEnv());
     const payload = JSON.parse(await runCli(["sources", "--json"]));
     const names = payload.sources.map((source: { source: string }) => source.source);
-    expect(names).toEqual(["openusage", "quota-axi", "opencode-catalog", "mistral-vibe", "machine"]);
+    expect(names).toEqual([
+      "openusage",
+      "quota-axi",
+      "opencode-catalog",
+      "opencode-local",
+      "cline",
+      "mistral-vibe",
+      "machine",
+    ]);
+  });
+
+  it("surfaces opencode-local and cline discovery in sources, --json, doctor, and keeps exit 1 without usage sources", async () => {
+    const { dir, cleanup } = tempDir("usage-axi-cli-discovery-");
+    const server = createServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "DeepSeek-V4.1-Flash-1214" },
+              { id: "cyberfrost" },
+              { id: "qwen4" },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("expected tcp address");
+    const localBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+    const secret = "fake-cli-discovery-never-leak";
+
+    try {
+      const ocConfig = join(dir, "opencode.jsonc");
+      writeFileSync(
+        ocConfig,
+        `{
+          "providers": {
+            "deepseek": {
+              "settings": { "baseURL": "${localBaseUrl}", "apiKey": "${secret}" },
+              "models": { "DeepSeek-V4.1-Flash-1214": {} }
+            }
+          },
+          "provider": {
+            "vllm": {
+              "options": { "baseURL": "${localBaseUrl}", "apiKey": "${secret}" },
+              "models": { "cyberfrost": {}, "qwen4": {} }
+            }
+          }
+        }`,
+      );
+      const clineHome = join(dir, ".cline");
+      mkdirSync(clineHome, { recursive: true });
+      writeJson(clineHome, "cli-config.json", { apiKey: secret });
+      writeJson(clineHome, "litellm-openai-compatible.json", {
+        openAiBaseUrl: "http://100.85.233.75:4000/v1",
+        openAiModelId: "auto-code",
+        openAiApiKey: secret,
+      });
+      const clineBin = join(dir, "cline-stub.sh");
+      writeFileSync(clineBin, "#!/bin/sh\necho '3.0.77'\n", { mode: 0o755 });
+      chmodSync(clineBin, 0o755);
+
+      Object.assign(process.env, selectorsEnv(), {
+        USAGE_AXI_OPENCODE_CONFIG: ocConfig,
+        USAGE_AXI_LOCAL_PROBE: "1",
+        USAGE_AXI_CLINE_BIN: clineBin,
+        USAGE_AXI_CLINE_HOME: clineHome,
+      });
+
+      const sourcesPayload = JSON.parse(await runCli(["sources", "--json"]));
+      const ocSrc = sourcesPayload.sources.find((s: { source: string }) => s.source === "opencode-local");
+      const clineSrc = sourcesPayload.sources.find((s: { source: string }) => s.source === "cline");
+      expect(ocSrc?.status).toBe("available");
+      expect(ocSrc?.detail).toContain("reachable");
+      expect(ocSrc?.detail).toContain("deepseek/DeepSeek-V4.1-Flash-1214");
+      expect(clineSrc?.status).toBe("available");
+      expect(clineSrc?.detail).toContain("3.0.77");
+      expect(clineSrc?.detail).toContain("warn=legacy-adi1-drift");
+
+      const usageJsonRaw = await runCli(["--json"]);
+      expect(usageJsonRaw).not.toContain(secret);
+      const usageJson = JSON.parse(usageJsonRaw);
+      expect(usageJson.discovery.opencodeLocal.recognizedModels).toEqual([
+        "deepseek/DeepSeek-V4.1-Flash-1214",
+        "litellm/cyberfrost",
+        "litellm/qwen4",
+      ]);
+      expect(usageJson.discovery.opencodeLocal.endpoints[0].probe.status).toBe("reachable");
+      expect(usageJson.discovery.cline.version).toBe("3.0.77");
+      expect(usageJson.discovery.cline.endpointDrift.detected).toBe(true);
+
+      const sel = await runSelector(
+        writeJson(dir, "usage-with-discovery.json", usageJson),
+        [{ harness: "claude" }],
+        epochOf(usageJson.generatedAt),
+      );
+      expect(sel.code).toBe(0);
+      expect(JSON.parse(sel.stdout).harness).toBe("claude");
+
+      const doctorDrift = JSON.parse(await runCli(["doctor", "--json"]));
+      const ocCheck = doctorDrift.checks.find((c: { check: string }) => c.check === "opencode-local");
+      const clineCheck = doctorDrift.checks.find((c: { check: string }) => c.check === "cline");
+      expect(ocCheck?.status).toBe("ok");
+      expect(clineCheck?.status).toBe("warn");
+      expect(clineCheck?.detail).toContain("100.85.233.75");
+      expect(clineCheck?.detail).toContain("100.91.62.28");
+
+      // Switching cline endpoint to canonical adi4 clears the doctor warning.
+      writeJson(clineHome, "litellm-openai-compatible.json", {
+        openAiBaseUrl: "http://100.91.62.28:4000/v1",
+        openAiModelId: "cyberfrost",
+      });
+      const doctorCanonical = JSON.parse(await runCli(["doctor", "--json"]));
+      const clineOk = doctorCanonical.checks.find((c: { check: string }) => c.check === "cline");
+      expect(clineOk?.status).toBe("ok");
+
+      // Unreachable local endpoint reports doctor warn for opencode-local.
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      const doctorUnreachable = JSON.parse(await runCli(["doctor", "--json"]));
+      const ocWarn = doctorUnreachable.checks.find((c: { check: string }) => c.check === "opencode-local");
+      expect(ocWarn?.status).toBe("warn");
+
+      // Presence of discovery adapters alone without openusage/quota-axi still exits 1.
+      process.env["USAGE_AXI_OPENUSAGE_JSON"] = missingFixture();
+      process.env["USAGE_AXI_QUOTA_AXI_JSON"] = missingFixture();
+      process.env["USAGE_AXI_OPENCODE_MODELS"] = missingFixture();
+      process.exitCode = 0;
+      const doctorFail = JSON.parse(await runCli(["doctor", "--json"]));
+      expect(doctorFail.checks.find((c: { check: string }) => c.check === "usage-source").status).toBe("fail");
+      expect(process.exitCode).toBe(1);
+    } finally {
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      }
+      cleanup();
+    }
   });
 
   it("reports doctor checks and fails when no source is available", async () => {
