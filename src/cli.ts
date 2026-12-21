@@ -17,7 +17,7 @@ export const TOP_HELP = `usage: usage-axi [command] [flags]
 commands[5]:
   (none)=quota, machine, sources, doctor, run-detached
 flags[5]:
-  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,mistral>, --json, --full, --force, --help, -v/--version
+  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,opencode-go,mistral>, --json, --full, --force, --help, -v/--version
 examples:
   usage-axi
   usage-axi --json --full
@@ -52,7 +52,8 @@ examples:
 
 export const SOURCES_HELP = `usage: usage-axi sources [flags]
 description:
-  Report which usage adapter served which data, and how fresh each source is.
+  Report which usage adapter served which data, including local OpenCode endpoints
+  (opencode-local), cline CLI metadata, and how fresh each source is.
 flags[2]:
   --json, --help
 examples:
@@ -62,7 +63,8 @@ examples:
 
 export const DOCTOR_HELP = `usage: usage-axi doctor [flags]
 description:
-  Check source availability and contract health; exit 1 when no usage source is available.
+  Check source availability, contract health, Claude conservation state, and local
+  endpoint drift diagnostics; exit 1 when no usage source is available.
 flags[2]:
   --json, --help
 examples:

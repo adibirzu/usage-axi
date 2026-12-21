@@ -31,13 +31,23 @@ const ENV_KEYS = [
   "USAGE_AXI_SUITE_BUSY",
   "USAGE_AXI_VIBE_HOME",
   "VIBE_HOME",
+  "USAGE_AXI_OPENCODE_CONFIG",
+  "USAGE_AXI_LOCAL_PROBE",
+  "USAGE_AXI_LOCAL_PROBE_TIMEOUT_MS",
+  "USAGE_AXI_CLINE_BIN",
+  "USAGE_AXI_CLINE_HOME",
+  "USAGE_AXI_CLAUDE_CONSERVE_THRESHOLD_PCT",
 ];
 
 export function clearUsageEnv(): void {
   for (const key of ENV_KEYS) delete process.env[key];
-  // Keep the vibe metadata source hermetic in tests unless a test points it at
-  // its own synthetic $VIBE_HOME fixture.
+  // Keep local metadata and network-probe sources hermetic in tests unless a
+  // test explicitly points them at its own synthetic fixtures.
   process.env["USAGE_AXI_VIBE_HOME"] = missingFixture();
+  process.env["USAGE_AXI_OPENCODE_CONFIG"] = missingFixture();
+  process.env["USAGE_AXI_LOCAL_PROBE"] = "0";
+  process.env["USAGE_AXI_CLINE_BIN"] = missingFixture();
+  process.env["USAGE_AXI_CLINE_HOME"] = missingFixture();
 }
 
 export function fixture(name: string): string {

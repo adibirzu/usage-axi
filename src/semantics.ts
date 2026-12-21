@@ -1,5 +1,6 @@
 import type {
   EffectiveAvailability,
+  ProviderQuota,
   QuotaSemantics,
   QuotaWindow,
 } from "./types.js";
@@ -58,4 +59,54 @@ export function poolRemaining(
     .map((window) => window.percentRemaining)
     .filter(usablePercent);
   return values.length ? Math.min(...values) : undefined;
+}
+
+/**
+ * Ensure `opencode` / `opencode-go` monthly windows always keep
+ * `kind: "monthly"` and bound `quotaSemantics.effectiveAvailability`, so an
+ * exhausted monthly budget can never be masked by healthy rolling/weekly
+ * windows when upstream semantics omit it.
+ */
+export function ensureMonthlyBoundsSemantics(provider: ProviderQuota): void {
+  if (provider.provider !== "opencode-go" && provider.provider !== "opencode") return;
+  const monthly = provider.windows.find(
+    (window) => (window.id === "monthly" || window.kind === "monthly") && usablePercent(window.percentRemaining),
+  );
+  if (!monthly) return;
+  monthly.kind = "monthly";
+  const monthlyPct = monthly.percentRemaining as number;
+
+  const hasKnown = provider.quotaSemantics.effectiveAvailability.some(
+    (entry) => entry.status === "known" && usablePercent(entry.effectivePercentRemaining),
+  );
+  if (!hasKnown) {
+    provider.quotaSemantics = synthesizeSemantics(provider.provider, provider.windows);
+    return;
+  }
+
+  const windowById = new Map(provider.windows.map((window) => [window.id, window]));
+  let updated = false;
+  for (const entry of provider.quotaSemantics.effectiveAvailability) {
+    const shouldBound =
+      entry.scope === "all_models" ||
+      (usablePercent(entry.effectivePercentRemaining) && entry.effectivePercentRemaining > monthlyPct);
+    if (!shouldBound) continue;
+    const bounded = entry.boundedBy.includes(monthly.id)
+      ? [...entry.boundedBy]
+      : [...entry.boundedBy, monthly.id];
+    const usableBounded = bounded
+      .map((id) => windowById.get(id))
+      .filter((window): window is QuotaWindow => Boolean(window && usablePercent(window.percentRemaining)));
+    if (!usableBounded.length) continue;
+    const minimum = Math.min(...usableBounded.map((window) => window.percentRemaining as number));
+    const limiting = usableBounded
+      .filter((window) => window.percentRemaining === minimum)
+      .map((window) => window.id);
+    entry.boundedBy = bounded;
+    entry.status = "known";
+    entry.effectivePercentRemaining = minimum;
+    entry.limitingWindowIds = limiting;
+    updated = true;
+  }
+  if (updated) provider.quotaSemantics.status = "known";
 }

@@ -1,6 +1,7 @@
 import { collectUsage } from "./sources/index.js";
 import { measureMachine } from "./sources/machine.js";
 import { parseFlags } from "./args.js";
+import { claudeConservationDoctorCheck } from "./conservation.js";
 import { launchDetachedRun, parseDetachedArgs, runDetachedSupervisor } from "./detached.js";
 import { join } from "node:path";
 import {
@@ -134,6 +135,8 @@ function buildDoctorChecks(
   const openusage = reports.find((report) => report.source === "openusage");
   const quotaAxi = reports.find((report) => report.source === "quota-axi");
   const catalog = reports.find((report) => report.source === "opencode-catalog");
+  const opencodeLocal = reports.find((report) => report.source === "opencode-local");
+  const cline = reports.find((report) => report.source === "cline");
   const mistralVibe = reports.find((report) => report.source === "mistral-vibe");
 
   const usageOk = openusage?.status === "available" || quotaAxi?.status === "available";
@@ -159,11 +162,46 @@ function buildDoctorChecks(
     status: catalog?.status === "available" ? "ok" : "warn",
     detail: catalog?.detail ?? "unknown",
   });
+  const opencodeLocalDrift = response.discovery?.opencodeLocal?.driftWarnings ?? [];
+  const opencodeLocalUnhealthy = (response.discovery?.opencodeLocal?.endpoints ?? []).some(
+    (endpoint) =>
+      endpoint.probe.status === "unreachable" ||
+      endpoint.probe.status === "timeout" ||
+      endpoint.probe.status === "error",
+  );
+  checks.push({
+    check: "opencode-local",
+    status:
+      opencodeLocal?.status === "available"
+        ? opencodeLocalDrift.length > 0 || opencodeLocalUnhealthy
+          ? "warn"
+          : "ok"
+        : "warn",
+    detail:
+      opencodeLocalDrift.length > 0
+        ? `${opencodeLocal?.detail ?? "available"}; ${opencodeLocalDrift.join(" ")}`
+        : (opencodeLocal?.detail ?? "unknown"),
+  });
+  const clineDrift = response.discovery?.cline?.endpointDrift;
+  checks.push({
+    check: "cline",
+    status:
+      cline?.status === "available"
+        ? clineDrift
+          ? "warn"
+          : "ok"
+        : "warn",
+    detail: clineDrift
+      ? `${cline?.detail ?? "available"}; ${clineDrift.warning}`
+      : (cline?.detail ?? "unknown"),
+  });
   checks.push({
     check: "mistral-vibe",
     status: mistralVibe?.status === "available" ? "ok" : "warn",
     detail: mistralVibe?.detail ?? "unknown",
   });
+  const conservation = claudeConservationDoctorCheck(response.providers);
+  if (conservation) checks.push(conservation);
   checks.push({
     check: "machine",
     status: machineMeasured ? "ok" : "warn",

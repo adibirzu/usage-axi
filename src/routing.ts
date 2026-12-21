@@ -1,5 +1,12 @@
 import type { OpencodeCatalogLoad } from "./sources/opencode-catalog.js";
-import type { FallbackPolicy, ProviderQuota, RouteFamily, RouteOutcome, RoutingReport } from "./types.js";
+import type {
+  ConservationPolicy,
+  FallbackPolicy,
+  ProviderQuota,
+  RouteFamily,
+  RouteOutcome,
+  RoutingReport,
+} from "./types.js";
 
 const LOCAL_QWEN_MODELS = new Set([
   "qwen38fn/qwen3.8-flash",
@@ -74,12 +81,26 @@ function zenProvider(providers: ProviderQuota[], catalog: OpencodeCatalogLoad): 
   );
 }
 
+function isFreshWithUsableWindows(provider: ProviderQuota | undefined): boolean {
+  return Boolean(
+    provider &&
+      provider.state.status === "fresh" &&
+      !provider.state.stale &&
+      provider.windows.some((window) => window.percentRemaining !== undefined),
+  );
+}
+
 function goProvider(providers: ProviderQuota[], catalog: OpencodeCatalogLoad): ProviderQuota | undefined {
   const named = providers.find((provider) => provider.provider === "opencode-go");
-  if (named || !hasGoCatalogModel(catalog)) return named;
-  return providers.find(
+  if (isFreshWithUsableWindows(named)) return named;
+  const opencodeGo = providers.find(
     (provider) => provider.provider === "opencode" && /\bgo\b/i.test(`${provider.label} ${provider.plan ?? ""}`),
   );
+  if (isFreshWithUsableWindows(opencodeGo) && (hasGoCatalogModel(catalog) || named !== undefined)) {
+    return opencodeGo;
+  }
+  if (named || !hasGoCatalogModel(catalog)) return named;
+  return opencodeGo;
 }
 
 /**
@@ -100,6 +121,13 @@ export function buildRoutingReport(providers: ProviderQuota[], catalog: Opencode
     availability: localQwenAvailability(catalog),
     localOnly: true,
   };
+  const conservationPolicies: ConservationPolicy[] = providers
+    .filter((provider) => provider.conservation?.active)
+    .map((provider) => ({
+      provider: provider.provider,
+      ...provider.conservation!,
+    }));
+
   return {
     routeFamilies,
     fallbackPolicies: [{
@@ -111,5 +139,6 @@ export function buildRoutingReport(providers: ProviderQuota[], catalog: Opencode
       preserve: ["taskId", "reasoningClass"],
       onTargetUnavailable: "fail",
     }],
+    ...(conservationPolicies.length ? { conservationPolicies } : {}),
   };
 }

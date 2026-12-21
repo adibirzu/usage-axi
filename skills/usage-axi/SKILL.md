@@ -14,48 +14,80 @@ You do not need usage-axi installed globally - invoke it with `npx -y usage-axi`
 usage-axi is data only: it reports declarative routing evidence but never selects or
 switches a route, recommends, proxies, logs in, refreshes credentials, or mutates provider
 state. It reads the OpenUsage CLI, quota-axi, the
-`opencode models` catalog, and the local machine, then prints what it found.
+`opencode models` catalog, local OpenCode config (`opencode-local`), the `cline` CLI
+and non-secret `~/.cline/` metadata, and the local machine, then prints what it found.
 
 ## When to use
 
-Use usage-axi whenever you need provider headroom or a machine-capacity verdict before
-deciding whether it is safe to keep working, when the user asks about usage, rate limits,
-remaining quota, or model pools, or when a router needs the quota-axi JSON contract.
+Use usage-axi whenever you need provider headroom, local endpoint reachability, CLI
+self-discovery, or a machine-capacity verdict before deciding whether it is safe to keep
+working, when the user asks about usage, rate limits, remaining quota, or model pools,
+or when a router needs the quota-axi JSON contract.
 
 ## Workflow
 
-1. Run `npx -y usage-axi` for compact TOON output.
+1. Run `npx -y usage-axi` for compact TOON output (including active `conservation`
+   and `discovery` blocks when present).
 2. Pass `--json --full` for the quota-axi JSON contract that `fm-dispatch-select.mjs select
    --quota-json` accepts unchanged. The default `--json` already carries the 15 fields the
    selector reads; `--full` adds provenance attempts, full pool model ids, and declarative
-   OpenCode fallback evidence for a consumer to act on.
-3. Pass `--provider claude,cursor` to scope providers, and `--force` to bypass OpenUsage's
-   five-minute cache and refresh now.
+   OpenCode fallback and conservation evidence for a consumer to act on.
+3. Pass `--provider claude,cursor` (or `opencode-go`) to scope providers, and `--force`
+   to bypass OpenUsage's five-minute cache and refresh now.
 4. Run `npx -y usage-axi machine` for the capacity verdict used by agent admission:
    active `agents` against `agentCeiling`, `loadPerCore`, `memoryFreePct`, `suiteSlotFree`,
    and local inference slots (`llamaSlotsBusy`/`llamaSlotsTotal`, configured ceiling `llamaParallel`).
    Check `totalAgents`, `idleAgents`, `idleByAdapter`, `excludedHelpers` and each root’s `state` and `stateReason` to audit the count.
    Before raising another OpenCode/local-qwen agent, refuse when `llamaSlotFree` is false.
-5. Run `npx -y usage-axi sources` to see which adapter served which provider and how fresh it is.
-6. Run `npx -y usage-axi doctor` to check source availability; exit 1 means no usage source was available.
+5. Run `npx -y usage-axi sources` to see which adapter served which provider, local
+   OpenCode/LiteLLM endpoint probe reachability (`opencode-local`), `cline` CLI metadata,
+   and how fresh each source is.
+6. Run `npx -y usage-axi doctor` to check source availability, `claude-conservation`
+   status, and legacy `adi1` vs canonical `adi4` endpoint drift warnings; exit 1 means
+   no usage source was available.
 
 ## Contract
 
 - Output is the quota-axi `schemaVersion` envelope extended additively: `windows[]` exactly as
-  quota-axi, plus `source`, `pools[]`, and a top-level `machine{}`.
-- OpenUsage is primary. quota-axi only fills providers OpenUsage lacks and never overrides an
-  OpenUsage window, so a live Cursor Auto window is never hidden by quota-axi's API 0 percent.
-- usage-axi never prints or stores account identity or credentials. Only percentages, window
-  bounds, reset times, and pool model ids leave the tool.
+  quota-axi, plus `source`, `pools[]`, optional `conservation`, top-level `discovery{}`,
+  and top-level `machine{}`.
+- OpenUsage is primary. OpenUsage v2 `<provider>@<hash>` keys are normalized to canonical
+  provider ids and account emails are stripped from labels before merge. quota-axi only fills
+  providers OpenUsage lacks (or reports without usable windows) and never overrides a live
+  OpenUsage window, so OpenUsage-first `codex` and Cursor Auto stay intact even if quota-axi
+  reports an error for that provider.
+- For `opencode-go`, the `monthly` window is surfaced distinctly alongside `rolling`/`session`
+  and `weekly` and always bounds `effectiveAvailability`, so an exhausted monthly budget
+  (`0%`) is never masked by healthy rolling or weekly windows.
+- When `claude` headroom drops to or below `USAGE_AXI_CLAUDE_CONSERVE_THRESHOLD_PCT` (default
+  `30%`) or `claude` is `rate_limited`, usage-axi emits an additive
+  `conservation` signal (`mode: "advanced_only"`, `scope: "advanced_tasks_only"`) and a
+  `doctor` warning (`claude-conservation`) without altering the selector fields.
+- `opencode-local` safely parses `~/.config/opencode/opencode.jsonc` (stripping comments and
+  trailing commas), discovers only private/local/Tailscale endpoints (ignoring public APIs),
+  explicitly recognizes local DeepSeek/LiteLLM models such as
+  `deepseek/DeepSeek-V4.1-Flash-1214`, `litellm/cyberfrost`, and `litellm/qwen4`, and runs
+  an optional bounded (`<= 2s`, fail-soft) unauthenticated `GET /v1/models` probe (HTTP
+  `401`/`403` reports `auth_required`). Disable probing with `USAGE_AXI_LOCAL_PROBE=0`.
+- `cline` detects the installed binary (bounded `--version`) and strictly allowlisted
+  non-secret metadata from `~/.cline/` (`cli-config.json` and
+  `litellm-openai-compatible.json` presence plus sanitized `openAiBaseUrl` and
+  `openAiModelId` only), warning when a legacy `adi1` endpoint (`100.85.233.75`) drifts
+  from canonical `adi4` (`100.91.62.28`).
+- Discovery adapters never satisfy `usage-source` on their own; exit 1 semantics stay
+  unchanged when neither OpenUsage nor quota-axi returned data.
+- usage-axi never prints or stores account identity, API keys, auth headers, tokens, or
+  credentials. Only percentages, window bounds, reset times, pool model ids, and strictly
+  allowlisted non-secret endpoint metadata leave the tool.
 
 ## Usage
 
 ```
 usage: usage-axi [command] [flags]
-commands[4]:
-  (none)=quota, machine, sources, doctor
+commands[5]:
+  (none)=quota, machine, sources, doctor, run-detached
 flags[5]:
-  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,mistral>, --json, --full, --force, --help, -v/--version
+  --provider <claude,codex,cursor,copilot,grok,kimi,zai,agy,opencode,opencode-go,mistral>, --json, --full, --force, --help, -v/--version
 examples:
   usage-axi
   usage-axi --json --full
@@ -64,6 +96,7 @@ examples:
   usage-axi machine
   usage-axi sources
   usage-axi doctor
+  usage-axi run-detached --timeout-seconds 3600 -- python3 -m unittest discover -s tests
 
 usage: usage-axi machine [flags]
 description:
@@ -87,7 +120,8 @@ examples:
 
 usage: usage-axi sources [flags]
 description:
-  Report which usage adapter served which data, and how fresh each source is.
+  Report which usage adapter served which data, including local OpenCode endpoints
+  (opencode-local), cline CLI metadata, and how fresh each source is.
 flags[2]:
   --json, --help
 examples:
@@ -96,7 +130,8 @@ examples:
 
 usage: usage-axi doctor [flags]
 description:
-  Check source availability and contract health; exit 1 when no usage source is available.
+  Check source availability, contract health, Claude conservation state, and local
+  endpoint drift diagnostics; exit 1 when no usage source is available.
 flags[2]:
   --json, --help
 examples:
